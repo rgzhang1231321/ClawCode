@@ -1,0 +1,78 @@
+﻿using ClawCode.Core.Models;
+
+namespace ClawCode.TUI.Configuration
+{
+    // 四段式配置,跟 ~/.clawcode/appsettings.json 的 4 个 section 一一对应
+    // 每个字段都有内建默认值,所以 appsettings 或 env var 都不配时还能跑(但 ApiKey 空会启动时提示)
+    public sealed record AppConfig
+    {
+        public LLMConfig LLM { get; init; } = new();
+        public WorkspaceConfig Workspace { get; init; } = new();
+        public ToolsConfig Tools { get; init; } = new();
+        public SessionConfig Session { get; init; } = new();
+        public WebConfig Web { get; init; } = new();
+        // McpServers 用 Dictionary<string, McpServerConfig> 而不是 List:
+        //   JSON 形态 {"name": {...}} 是 dict,key 就是 server 名字(贴 Claude Desktop 标准)
+        public Dictionary<string, McpServerConfig> McpServers { get; init; } = new();
+    }
+
+    public sealed record LLMConfig
+    {
+        // ApiKey:不设默认值(空字符串),由 Bootstrapper 启动时验证,空则提示用户
+        public string ApiKey { get; init; } = "";
+        // Endpoint:OpenAI 兼容 endpoint 的通用默认;Azure OpenAI / Ollama 用户需改
+        public string Endpoint { get; init; } = "https://api.openai.com/v1";
+        public string Model { get; init; } = "deepseek-chat";
+        // FastModel:便宜/快的模型,专供 Web 工具二次摘要(把长正文/搜索结果蒸馏掉,省主模型 context)
+        //   留空 → 降级用 Model(同一个模型也能摘要,只是不省钱)
+        //   跟 Model 共用同一 Endpoint + ApiKey(OpenAI 协议下只是 model 名不同)
+        public string FastModel { get; init; } = "";
+    }
+
+    public sealed record WorkspaceConfig
+    {
+        // Root:空字符串,让 Bootstrapper 解析后再决定回退到 CurrentDirectory
+        public string Root { get; init; } = "";
+        // StrictMode:false 意味着越界"问用户",true 是"直接抛"(Gateway 安全场景)
+        public bool StrictMode { get; init; } = false;
+    }
+
+    public sealed record ToolsConfig
+    {
+        // Allow/Deny 规则格式 "ToolName(pattern)"
+        // 默认空列表 —— 如果 appsettings 和 env var 都没配,所有工具行为都走 Ask(由 AllowAllPolicy 兜底)
+        public List<string> Allow { get; init; } = new();
+        public List<string> Deny { get; init; } = new();
+        // /tools 列表最大行数,超过则截断并在末尾显示 "显示 N/M 个工具"
+        // 默认 100:MCP server 频繁加载 100+ 工具时翻找不便,截断加搜索提示
+        public int MaxListRows { get; init; } = 100;
+        // /tools 列表是否显示描述列(关闭后更紧凑)
+        public bool ShowDescriptionInList { get; init; } = true;
+    }
+
+    // 会话持久化配置(/save /sessions /resume 命令的落盘相关)
+    public sealed record SessionConfig
+    {
+        // Directory:空 → 默认 ~/.clawcode/sessions
+        public string Directory { get; init; } = "";
+        // MaxSaved:超过则按 UpdatedAt 删最旧(防止磁盘无限增长)
+        // 0 / 负数 = 不删
+        public int MaxSaved { get; init; } = 50;
+    }
+
+    // Web 工具配置 —— WebFetch 无 key 也能跑,WebSearch 必须配 provider+key
+    //   SearchProvider:支持 "bocha"(国内直连) / "tavily" / "brave" —— 留空 = 不注册 WebSearch
+    //   SearchApiKey:跟 LLM.ApiKey 一样,绝对不写进默认文件,引导用户用 env var 或手动填
+    public sealed record WebConfig
+    {
+        // SearchProvider:留空 → WebSearch 工具不挂载(避免 LLM 调一个必然报错的工具)
+        public string SearchProvider { get; init; } = "";
+        public string SearchApiKey { get; init; } = "";
+        // SearchEndpoint:留空走 provider 默认端点(bocha 写死 https://api.bochaai.com/v1/web-search)
+        public string SearchEndpoint { get; init; } = "";
+        // MaxContentLength:WebFetch 抓到的 HTML 转正文后截断到多少字符(防撑爆 context)
+        public int MaxContentLength { get; init; } = 100_000;
+        // TimeoutMs:HTTP 请求超时(WebFetch / WebSearch 共用)
+        public int TimeoutMs { get; init; } = 15_000;
+    }
+}

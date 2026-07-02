@@ -1,0 +1,18 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>ClawCode.Gateway</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ClawCode.Core\ClawCode.Core.csproj" />
+    <ProjectReference Include="..\ClawCode.Agents\ClawCode.Agents.csproj" />
+  </ItemGroup>
+
+  <!-- Phase 12 才会启用:Microsoft.AspNetCore.App, FluentValidation 等 -->
+
+</Project>

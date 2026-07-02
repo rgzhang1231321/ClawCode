@@ -1,0 +1,109 @@
+﻿using ClawCode.Core.Models;
+using Microsoft.Extensions.Configuration;
+
+namespace ClawCode.TUI.Configuration
+{
+    public static class ConfigurationBootstrapper
+    {
+        // 加载优先级:env var(最高) > ~/.clawcode/appsettings.json > 内建默认值(最低)
+        // 首次运行且 appsettings.json 不存在 → 自动创建最小配置
+        public static AppConfig Load(string configDir)
+        {
+            // (1) 定位配置文件路径
+            //    configDir 由调用方传(方便测试传入临时目录),正式用:
+            //    Path.Combine(Environment.GetFolderPath(UserProfile), ".clawcode")
+            var configPath = Path.Combine(configDir, "appsettings.json");
+
+            // (2) 自动创建最小配置(如果 appsettings.json 不存在)
+            //    创建时机:Load() 时检测,统一入口。不单独拎到 Main 里做。
+            //    写文件失败时静默跳过,走 env var 兜底。
+            if (!File.Exists(configPath))
+            {
+                TryCreateDefaultConfig(configPath);
+            }
+
+            // (3) ConfigurationBuilder 双源:appsettings.json + env var
+            //    AddEnvironmentVariables 自动将 env var 名中的 _ 映射为 :
+            //    例如 $env:LLM_API_KEY → config key "LLM:ApiKey" → Bind() 匹配 LLMConfig.ApiKey
+            //    appsettings 优先级低,env var 同名覆盖
+            var builder = new ConfigurationBuilder()
+                .SetBasePath(configDir)
+                .AddJsonFile("appsettings.json", optional: true, reloadOnChange: false)
+                .AddEnvironmentVariables();
+
+            // (4) Bind 到强类型 record
+            var configRoot = builder.Build();
+            var appConfig = new AppConfig();
+            configRoot.GetSection("LLM").Bind(appConfig.LLM);
+            configRoot.GetSection("Workspace").Bind(appConfig.Workspace);
+            configRoot.GetSection("Tools").Bind(appConfig.Tools);
+            configRoot.GetSection("McpServers").Bind(appConfig.McpServers);
+            configRoot.GetSection("Session").Bind(appConfig.Session);
+            configRoot.GetSection("Web").Bind(appConfig.Web);
+            return appConfig;
+        }
+
+        // 自动创建 ~/.clawcode/appsettings.json(最小配置,不含 ApiKey,安全)
+        // ApiKey 放在磁盘明文不安全,用户应通过 env var 设置或手动编辑填入
+        // 用 System.Text.Json 序列化(不是 ConfigurationBuilder 写 JSON,后者没写功能)
+        private static void TryCreateDefaultConfig(string configPath)
+        {
+            try
+            {
+                var configDir = Path.GetDirectoryName(configPath);
+                if (!string.IsNullOrEmpty(configDir))
+                {
+                    Directory.CreateDirectory(configDir);
+                }
+
+                // 最小配置:ApiKey 留空,用 env var 或用户手动填入
+                var defaultConfig = new
+                {
+                    LLM = new
+                    {
+                        ApiKey = "",
+                        Endpoint = Environment.GetEnvironmentVariable("LLM_ENDPOINT") ?? "https://apiyun.net/v1",
+                        Model = Environment.GetEnvironmentVariable("LLM_MODEL") ?? "deepseek-v4-flash",
+                        // FastModel:Web 工具二次摘要用的便宜模型
+                        //   优先 env var LLM_FAST_MODEL(跟 Model 同样命名规则,容易记)
+                        //   留空 → 程序内降级到 Model 字段
+                        FastModel = Environment.GetEnvironmentVariable("LLM_FAST_MODEL") ?? ""
+                    },
+                    Workspace = new
+                    {
+                        Root = Environment.CurrentDirectory,
+                        StrictMode = false
+                    },
+                    Tools = new
+                    {
+                        Allow = Array.Empty<string>(),
+                        Deny = Array.Empty<string>()
+                    },
+                    // Web:SearchProvider/SearchApiKey 留空 —— WebSearch 默认不挂载,用户填了才生效
+                    //   跟 LLM.ApiKey 一样,key 不落磁盘明文,引导用户 env var 或手动填
+                    Web = new
+                    {
+                        SearchProvider = "",
+                        SearchApiKey = "",
+                        SearchEndpoint = "",
+                        MaxContentLength = 100_000,
+                        TimeoutMs = 15_000
+                    },
+                    McpServers = new Dictionary<string, McpServerConfig>()
+                };
+
+                var json = System.Text.Json.JsonSerializer.Serialize(defaultConfig, new System.Text.Json.JsonSerializerOptions
+                {
+                    WriteIndented = true
+                });
+                File.WriteAllText(configPath, json);
+                Console.Error.WriteLine($"[配置] 已创建默认配置文件: {configPath}");
+                Console.Error.WriteLine("[配置] 请编辑该文件填入 LLM.ApiKey,或通过 $env:LLM_API_KEY 设置");
+            }
+            catch
+            {
+                // 写文件失败不致命,走 env var 兜底
+            }
+        }
+    }
+}

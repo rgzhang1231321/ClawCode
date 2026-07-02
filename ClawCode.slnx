@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ClawCode.Agents/ClawCode.Agents.csproj" />
+    <Project Path="src/ClawCode.Core/ClawCode.Core.csproj" />
+    <Project Path="src/ClawCode.Gateway/ClawCode.Gateway.csproj" />
+    <Project Path="src/ClawCode.TUI/ClawCode.TUI.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ClawCode.Tests/ClawCode.Tests.csproj" />
+  </Folder>
+</Solution>
