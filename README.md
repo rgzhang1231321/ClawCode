@@ -1,32 +1,52 @@
 # ClawCode
 
-## 📦 分发包
+## 🔧 编译
 
-```
-build/ClawCode-Release/
-```
-
-## 👤 用户安装 (3 步)
-
-1. 复制 `ClawCode-Release` 文件夹到任意位置
-2. 右键 `setup-global-command.ps1` → Run with PowerShell
-3. 重启 CMD，输入 `clawcode` 使用
-
-## 🗑️ 用户卸载 (2 步)
-
-1. 右键 `uninstall.ps1` → Run with PowerShell，输入 `yes` 确认
-2. 重启 CMD
-
-## 🔧 编译新版本
+在项目根目录执行：
 
 ```cmd
 build-release.bat
 ```
 
-## 📁 文件说明
+编译完成后，会在 `build\` 下生成分发文件夹（名称会在控制台输出）。
 
-- `clawcode.exe` - 主程序
-- `*.dll` - 依赖库 (239 个)
-- `setup-global-command.ps1` - 安装脚本
-- `uninstall.ps1` - 卸载脚本
-- `README-USER.md` - 详细说明
+---
+
+## 👤 安装
+
+1. **进入编译生成的分发文件夹**
+2. **执行安装脚本**：
+
+   ```cmd
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+
+3. **重启 CMD**（关闭当前窗口，打开新窗口）
+4. **使用**：
+
+   ```cmd
+   clawcode
+   ```
+
+---
+
+## 🗑️ 卸载
+
+1. **进入之前安装时使用的文件夹**（包含 `uninstall.ps1`）
+2. **执行卸载脚本**：
+
+   ```cmd
+   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+   ```
+
+3. **重启 CMD**，`clawcode` 命令将不再可用。
+
+---
+
+## 📄 分发包内容
+
+| 文件            | 说明     |
+| --------------- | -------- |
+| `clawcode.exe`  | 主程序   |
+| `install.ps1`   | 安装脚本 |
+| `uninstall.ps1` | 卸载脚本 |
