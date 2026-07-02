@@ -1,5 +1,6 @@
 ﻿using ClawCode.Agents;
 using ClawCode.Agents.Extensions;
+using ClawCode.Agents.Skills;
 using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
@@ -143,13 +144,36 @@ namespace ClawCode.TUI
 
             allTools.AddRange(mcpSession.Tools);
 
+            // ============== 6.6 加载 Skills(扫描说明书 + 资产,执行仍走 allTools) ==============
+            // 只扫描三处: <workspaceRoot>/.clawcode/skills、~/.clawcode/skills、~/.agents/skills。
+            // 不访问 .claude;不扫项目子目录;同名优先级 ProjectLocal > UserGlobal > SharedAgents。
+            var skillScanner = new SkillScanner(workspaceRoot, userProfile);
+            var skills = appConfig.Skills.Enabled
+                ? skillScanner.ScanAll()
+                : Array.Empty<SkillDescriptor>();
+            var skillToolRegistry = new SkillToolRegistry(allTools);
+            var skillRuntime = new SkillRuntime(skillToolRegistry);
 
+            // 注册 LoadSkill 工具给 LLM:LLM 从系统提示词里的技能目录判断哪些技能有用,
+            //   再调用此工具加载完整技能说明,不靠代码匹配
+            if (skills.Count > 0)
+            {
+                allTools.Add(AIFunctionFactory.Create(
+                    new LoadSkillTool(skills, skillRuntime).LoadSkill));
+            }
+
+            // 构造技能目录并追加到 SystemInstruction:让 LLM 知道有哪些技能可用,
+            //   以及如何通过 LoadSkill 工具加载
+            var skillCatalog = skillRuntime.BuildCatalog(skills);
+            var systemInstruction = skills.Count > 0
+                ? AgentSystemPrompt.Default + "\n\n" + skillCatalog
+                : AgentSystemPrompt.Default;
 
             var config = new AgentConfig
             {
                 Id = AgentId.New(),                                  // 留空也能跑,这里显式生成
                 Name = "ClawCode",                                  // 跟 ClawAgent 默认 "ClawAgent" 对齐成项目名
-                SystemInstruction = AgentSystemPrompt.Default,       // 固化在代码里,Phase 9 之后会从 appsettings 读
+                SystemInstruction = systemInstruction,       // 固化在代码里,Phase 9 之后会从 appsettings 读
                 Tools = allTools
             };
 
@@ -170,7 +194,8 @@ namespace ClawCode.TUI
                 Endpoint = appConfig.LLM.Endpoint,
                 ToolCount = allTools.Count,
                 McpServerCount = mcpSession.ClientCount,
-                McpToolCount = mcpSession.Tools.Count
+                McpToolCount = mcpSession.Tools.Count,
+                SkillCount = skills.Count
             };
             var chatLoop = new ChatLoop(factory, display, tracePanel, trace, config, appConfig.Tools, sessionStore, welcome);
 

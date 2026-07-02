@@ -40,6 +40,7 @@ namespace ClawCode.TUI.Configuration
             configRoot.GetSection("McpServers").Bind(appConfig.McpServers);
             configRoot.GetSection("Session").Bind(appConfig.Session);
             configRoot.GetSection("Web").Bind(appConfig.Web);
+            configRoot.GetSection("Skills").Bind(appConfig.Skills);
             return appConfig;
         }
 

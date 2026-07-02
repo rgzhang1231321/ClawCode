@@ -11,6 +11,7 @@ namespace ClawCode.TUI.Configuration
         public ToolsConfig Tools { get; init; } = new();
         public SessionConfig Session { get; init; } = new();
         public WebConfig Web { get; init; } = new();
+        public SkillsConfig Skills { get; init; } = new();
         // McpServers 用 Dictionary<string, McpServerConfig> 而不是 List:
         //   JSON 形态 {"name": {...}} 是 dict,key 就是 server 名字(贴 Claude Desktop 标准)
         public Dictionary<string, McpServerConfig> McpServers { get; init; } = new();
@@ -74,5 +75,12 @@ namespace ClawCode.TUI.Configuration
         public int MaxContentLength { get; init; } = 100_000;
         // TimeoutMs:HTTP 请求超时(WebFetch / WebSearch 共用)
         public int TimeoutMs { get; init; } = 15_000;
+    }
+
+    // 技能系统配置 —— 扫描目录固定(项目/用户全局/共享),不开放配置,只暴露开关
+    public sealed record SkillsConfig
+    {
+        // Enabled:false → 完全不扫描技能,LoadSkill 工具也不注册
+        public bool Enabled { get; init; } = true;
     }
 }

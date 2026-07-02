@@ -83,12 +83,10 @@ namespace ClawCode.TUI
 
                     if (input.StartsWith("/"))
                     {
-                        // 命令分发
                         await HandleCommandAsync(input, ct).ConfigureAwait(false);
                     }
                     else
                     {
-                        // 普通输入 → 交给 agent 处理
                         await HandleMessageAsync(input, ct).ConfigureAwait(false);
                         // 每轮用户消息后自动持久化:防止 Ctrl+C 突然退出丢上下文
                         //   失败不抛(Save 内部已吞),最多打一句提示
@@ -121,6 +119,7 @@ namespace ClawCode.TUI
             await _display.RenderStreamingAsync(_agent.SendAsync(input, ct)).ConfigureAwait(false);
         }
 
+        // 内建 slash 命令分发;未知命令回显一行提示
         private async Task HandleCommandAsync(string input, CancellationToken ct)
         {
             var spaceIdx = input.IndexOf(' ');
@@ -246,7 +245,7 @@ namespace ClawCode.TUI
 
                 default:
                     lock (ConsoleGate.Sync)
-                        AnsiConsole.MarkupLine($"[grey](未知命令: {Markup.Escape(cmd)},输入 /help 查看支持命令)[/]");
+                        AnsiConsole.MarkupLine("[grey]未知命令 \"{0}\"(输入 /help 查看可用命令)[/]", Markup.Escape(cmd));
                     break;
             }
         }

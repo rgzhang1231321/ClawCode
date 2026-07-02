@@ -57,6 +57,7 @@ namespace ClawCode.TUI.Rendering
             Row("", "rgb(140,140,140)", "endpoint",
                 string.IsNullOrWhiteSpace(info.Endpoint) ? "(默认)" : info.Endpoint, "rgb(180,180,180)");
             Row("", "rgb(154,206,127)", "tools", $"{info.ToolCount} 个已加载", "rgb(154,206,127)");
+            Row("", "rgb(0,200,200)", "skills", $"{info.SkillCount} 个已加载", "rgb(0,200,200)");
             Row("", "rgb(255,175,95)", "mcp",
                 info.McpServerCount > 0
                     ? $"{info.McpServerCount} 个服务 / {info.McpToolCount} 个工具"
@@ -340,5 +341,7 @@ namespace ClawCode.TUI.Rendering
         // MCP 加载情况:成功连接的 server 数 + 它们贡献的工具数(欢迎屏单列一行)
         public int McpServerCount { get; init; }
         public int McpToolCount { get; init; }
+        // Skills 加载情况:合并去重后的技能总数
+        public int SkillCount { get; init; }
     }
 }
