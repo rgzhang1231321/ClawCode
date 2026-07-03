@@ -64,6 +64,10 @@ namespace ClawCode.Agents.Tools
             string? includePattern = null,
             CancellationToken cancellationToken = default)
         {
+            if (string.IsNullOrWhiteSpace(pattern))
+            {
+                return "[Error] Grep requires a non-empty 'pattern' argument.";
+            }
             // (1) 解析 path(搜索根,默认 workspace 根)
             var access = _paths.ResolveDirectoryPath(path);
             // (2) 越界处理 —— 跟其他工具一模一样的模式

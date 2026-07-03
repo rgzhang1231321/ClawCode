@@ -3,7 +3,6 @@ using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
 using Microsoft.Extensions.AI;
 using Spectre.Console;
-using Spectre.Console.Rendering;
 using System.Text;
 
 namespace ClawCode.TUI.Rendering
@@ -112,104 +111,99 @@ namespace ClawCode.TUI.Rendering
 
 
 
-        // 流式渲染一轮 LLM 回复 —— 用 AnsiConsole.Live 包一个 Panel 实时重绘:
-        //   思考区(灰,实时全文) → 正文 → 工具事件历史 → 底部 Usage 行(实时 token 计数)
-        //   不持 ConsoleGate.Sync:Live 接管光标,持锁会让 trace pump 写 trace 时死锁
-        //   极小概率 trace 行插进 Live 区域(跟旧实现一致,pump 写一行就几微秒,可接受)
+        // 流式渲染一轮 LLM 回复 —— 逐行直接输出,不包 Live Panel。
+        //   工具调用/结果行即时输出,不与 LLM 正文交错;
+        //   思考内容默认隐藏,回合结束显示提示,用户可通过 /reason 查看。
+        //   回合结束时打印 token 汇总一行。
+        //   不持 ConsoleGate.Sync 以外的锁:trace pump 写一行就几微秒,用户几乎无感。
         public async Task RenderStreamingAsync(
             IAsyncEnumerable<AgentStreamChunk> stream,
             CancellationToken ct = default)
         {
             var reasoning = new StringBuilder();
-            var body = new StringBuilder();
-            var toolEvents = new List<string>();
             var inTok = 0;
             var outTok = 0;
             var hadReasoning = false;
             var hadUsage = false;
+            var contentStarted = false;
 
-            // 构造当前帧的 IRenderable —— 每次 chunk 来都重新拼,Live 负责差异重绘
-            IRenderable BuildFrame()
+            try
             {
-                var rows = new List<IRenderable>();
-
-                if (hadReasoning)
+                await foreach (var chunk in stream.WithCancellation(ct).ConfigureAwait(false))
                 {
-                    // 默认隐藏思考正文,只显示长度摘要;终端无法像 WebView 一样鼠标点击展开
-                    rows.Add(new Markup($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]"));
-                    rows.Add(new Text(""));
-                }
-
-                if (body.Length > 0)
-                    rows.Add(new Markup(Markup.Escape(body.ToString())));
-
-                foreach (var ev in toolEvents)
-                    rows.Add(new Markup(ev));
-
-                if (hadUsage)
-                {
-                    rows.Add(new Text(""));
-                    rows.Add(new Markup($"[grey]tokens: in {inTok} / out {outTok}[/]"));
-                }
-
-                if (rows.Count == 0) rows.Add(new Text(""));
-                return new Panel(new Rows(rows))
-                    .Border(BoxBorder.Rounded)
-                    .BorderColor(new Color(120, 120, 140))
-                    .Padding(1, 0, 1, 0);
-            }
-
-            await AnsiConsole.Live(BuildFrame())
-                .AutoClear(false)   // 退出后保留最终帧(下一轮 ❯ 跟在后面)
-                .Overflow(VerticalOverflow.Visible)
-                .StartAsync(async ctx =>
-                {
-                    await foreach (var chunk in stream.WithCancellation(ct).ConfigureAwait(false))
+                    switch (chunk)
                     {
-                        switch (chunk)
-                        {
-                            case AgentStreamChunk.Reasoning r:
-                                reasoning.Append(r.Content);
-                                hadReasoning = true;
-                                break;
+                        case AgentStreamChunk.Reasoning r:
+                            reasoning.Append(r.Content);
+                            hadReasoning = true;
+                            break;
 
-                            case AgentStreamChunk.Text t:
-                                body.Append(t.Content);
-                                break;
+                        case AgentStreamChunk.Text t:
+                            lock (ConsoleGate.Sync)
+                            {
+                                if (!contentStarted)
+                                {
+                                    contentStarted = true;
+                                    if (hadReasoning)
+                                        AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
+                                }
+                                AnsiConsole.Write(t.Content);
+                            }
+                            break;
 
-                            case AgentStreamChunk.ToolCall call:
-                                // 工具事件压栈:Live 期间完整历史都显示,长 ArgsJson 不截断(trace 面板可看详情)
-                                toolEvents.Add($"[yellow]...{Markup.Escape(call.ToolName)}({Markup.Escape(call.ArgumentsJson)})[/]");
-                                break;
+                        case AgentStreamChunk.ToolCall call:
+                            lock (ConsoleGate.Sync)
+                            {
+                                if (!contentStarted)
+                                {
+                                    contentStarted = true;
+                                    if (hadReasoning)
+                                        AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
+                                }
+                                AnsiConsole.MarkupLine($"[yellow]...{Markup.Escape(call.ToolName)}({Markup.Escape(call.ArgumentsJson)})[/]");
+                            }
+                            break;
 
-                            case AgentStreamChunk.ToolResult r:
-                                var color = r.IsSuccess ? "grey" : "red";
-                                toolEvents.Add($"[{color}][[工具结果]] {Markup.Escape(r.ToolName)} => {Markup.Escape(r.ResultText)} (成功={r.IsSuccess})[/]");
-                                break;
+                        case AgentStreamChunk.ToolResult r:
+                            var color = r.IsSuccess ? "grey" : "red";
+                            lock (ConsoleGate.Sync)
+                            {
+                                if (!contentStarted)
+                                {
+                                    contentStarted = true;
+                                    if (hadReasoning)
+                                        AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
+                                }
+                                AnsiConsole.MarkupLine($"[{color}][[工具结果]] {Markup.Escape(r.ToolName)} => {Markup.Escape(r.ResultText)} (成功={r.IsSuccess})[/]");
+                            }
+                            break;
 
-                            case AgentStreamChunk.Usage u:
-                                // MAF OpenAI 实现每帧带累加值,直接覆盖即可(不用自己累加)
-                                inTok = u.InputTokens;
-                                outTok = u.OutputTokens;
-                                hadUsage = true;
-                                break;
+                        case AgentStreamChunk.Usage u:
+                            inTok = u.InputTokens;
+                            outTok = u.OutputTokens;
+                            hadUsage = true;
+                            break;
 
-                            case AgentStreamChunk.TurnComplete:
-                                // 流终止,Live 自然退出;不需要特殊处理
-                                break;
-                        }
-                        ctx.UpdateTarget(BuildFrame());
-                        ctx.Refresh();
+                        case AgentStreamChunk.TurnComplete:
+                            break;
                     }
-                }).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // finally 保证即使流抛异常,也能打印 token 汇总,避免用户看不到消耗
+                _lastHadReasoning = hadReasoning;
+                _lastReasoning = hadReasoning ? reasoning.ToString() : null;
 
-            _lastHadReasoning = hadReasoning;
-            _lastReasoning = hadReasoning ? reasoning.ToString() : null;
-
-            // 回合结束换行:下次 PromptUserInput 的 ❯ 跟在后面,需要分隔
-            lock (ConsoleGate.Sync)
-                AnsiConsole.WriteLine();
+                lock (ConsoleGate.Sync)
+                {
+                    if (hadUsage && (inTok > 0 || outTok > 0))
+                        AnsiConsole.MarkupLine($"[grey]tokens: in {inTok} / out {outTok}[/]");
+                    AnsiConsole.WriteLine();
+                }
+            }
         }
+
         public void RenderLastReasoning()
         {
             lock (ConsoleGate.Sync)

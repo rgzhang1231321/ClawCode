@@ -37,6 +37,7 @@ namespace ClawCode.TUI.Configuration
             configRoot.GetSection("LLM").Bind(appConfig.LLM);
             configRoot.GetSection("Workspace").Bind(appConfig.Workspace);
             configRoot.GetSection("Tools").Bind(appConfig.Tools);
+            configRoot.GetSection("Tools:RunScript").Bind(appConfig.Tools.RunScript);
             configRoot.GetSection("McpServers").Bind(appConfig.McpServers);
             configRoot.GetSection("Session").Bind(appConfig.Session);
             configRoot.GetSection("Web").Bind(appConfig.Web);
@@ -78,7 +79,16 @@ namespace ClawCode.TUI.Configuration
                     Tools = new
                     {
                         Allow = Array.Empty<string>(),
-                        Deny = Array.Empty<string>()
+                        Deny = Array.Empty<string>(),
+                        // RunScript 解释器白名单:默认 python3/node/pwsh,用户可改
+                        // 配置项注释见 AppConfig.cs RunScriptConfig 的 XML 文档
+                        RunScript = new
+                        {
+                            AllowedInterpreters = new[] { "python3", "node", "pwsh" },
+                            DefaultTimeoutMs = 30_000,
+                            MaxTimeoutMs = 300_000,
+                            PreviewLines = 50
+                        }
                     },
                     // Web:SearchProvider/SearchApiKey 留空 —— WebSearch 默认不挂载,用户填了才生效
                     //   跟 LLM.ApiKey 一样,key 不落磁盘明文,引导用户 env var 或手动填

@@ -95,6 +95,20 @@ namespace ClawCode.TUI
             var allTools = new List<AIFunction>(fileTools);
             allTools.AddRange(shellTools);
 
+            // ============== 6.2.5 RunScript 工具(白名单受控的脚本执行) ==============
+            // AllowedInterpreters 从配置读,留空 = 拒绝所有解释器(等价于禁用 RunScript)
+            //   默认 ["python3", "node", "pwsh"] 在 RunScriptConfig 的 C# 默认值里,
+            //   用户可在 appsettings.json 的 Tools.RunScript.AllowedInterpreters 覆盖
+            allTools.Add(AIFunctionFactory.Create(new RunScriptTool(
+                workspaceRoot: workspaceRoot,
+                approval: approvalCallback,
+                strictMode: appConfig.Workspace.StrictMode,
+                allowedInterpreters: appConfig.Tools.RunScript.AllowedInterpreters,
+                defaultTimeoutMs: appConfig.Tools.RunScript.DefaultTimeoutMs,
+                maxTimeoutMs: appConfig.Tools.RunScript.MaxTimeoutMs,
+                previewLines: appConfig.Tools.RunScript.PreviewLines,
+                runner: processRunner).RunScriptAsync));
+
             // ============== 6.3 Web 工具(WebFetch + WebSearch) ==============
             // 共享 HttpClient —— 每次 new HttpClient 会耗尽 socket,生产级硬要求
             //   Timeout 用 appConfig.Web.TimeoutMs(默认 15s)
@@ -165,9 +179,17 @@ namespace ClawCode.TUI
             // 构造技能目录并追加到 SystemInstruction:让 LLM 知道有哪些技能可用,
             //   以及如何通过 LoadSkill 工具加载
             var skillCatalog = skillRuntime.BuildCatalog(skills);
-            var systemInstruction = skills.Count > 0
-                ? AgentSystemPrompt.Default + "\n\n" + skillCatalog
-                : AgentSystemPrompt.Default;
+            // 工作区信息:动态拼到系统提示词里,LLM 立刻知道绝对路径和 OS,不用先 pwd 摸索
+            //   跟 AgentSystemPrompt.Default 用 const 不同 —— 这段含运行时变量,只能在这里拼
+            //   LLM 拿到绝对路径后,自然倾向直接用 ./ 相对路径,不会再尝试 `cd ~` 跳到 WSL 家目录
+            var workspaceInfo =
+                $"\n\n当前环境:\n" +
+                $"- 操作系统: {Environment.OSVersion.VersionString}\n" +
+                $"- 工作区根目录(workspaceRoot): {workspaceRoot}\n" +
+                $"- 所有文件工具的相对路径都以这个目录为基准;绝对路径也优先用这个目录下的\n" +
+                $"- 除非用户有明确要求，否则优先再根目录或者用户指定的安全目录下操作文件";
+            var systemInstruction = AgentSystemPrompt.Default + workspaceInfo
+                + (skills.Count > 0 ? "\n\n" + skillCatalog : string.Empty);
 
             var config = new AgentConfig
             {

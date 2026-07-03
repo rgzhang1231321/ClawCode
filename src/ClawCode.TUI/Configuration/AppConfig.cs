@@ -44,11 +44,48 @@ namespace ClawCode.TUI.Configuration
         // 默认空列表 —— 如果 appsettings 和 env var 都没配,所有工具行为都走 Ask(由 AllowAllPolicy 兜底)
         public List<string> Allow { get; init; } = new();
         public List<string> Deny { get; init; } = new();
+
+        /// <summary>
+        /// RunScript 工具配置:解释器白名单 + 超时 + 预览行数。
+        /// 对应 appsettings.json 的 "Tools:RunScript" 节。
+        /// </summary>
+        public RunScriptConfig RunScript { get; init; } = new();
+
         // /tools 列表最大行数,超过则截断并在末尾显示 "显示 N/M 个工具"
         // 默认 100:MCP server 频繁加载 100+ 工具时翻找不便,截断加搜索提示
         public int MaxListRows { get; init; } = 100;
         // /tools 列表是否显示描述列(关闭后更紧凑)
         public bool ShowDescriptionInList { get; init; } = true;
+    }
+
+    /// <summary>
+    /// RunScript 工具的运行参数。
+    /// 所有项都在 appsettings.json 的 "Tools:RunScript" 下可覆盖。
+    /// </summary>
+    public sealed record RunScriptConfig
+    {
+        /// <summary>
+        /// 允许执行的解释器命令名白名单(精确匹配,大小写不敏感)。
+        /// 默认 ["python3", "node", "pwsh"] 覆盖最常见的三种脚本场景。
+        /// Windows 用户通常把 "python3" 换成 "python"。
+        /// 留空 = 拒绝所有解释器,等价于禁用 RunScript 工具。
+        /// </summary>
+        public List<string> AllowedInterpreters { get; init; } = new() { "python3", "node", "pwsh" };
+
+        /// <summary>
+        /// LLM 未指定 timeoutMs 时使用的默认超时(毫秒)。
+        /// </summary>
+        public int DefaultTimeoutMs { get; init; } = 30_000;
+
+        /// <summary>
+        /// LLM 指定超过该值的 timeoutMs 会被截断到该值(毫秒)。
+        /// </summary>
+        public int MaxTimeoutMs { get; init; } = 300_000;
+
+        /// <summary>
+        /// 审批面板展示脚本内容预览的行数(从文件头开始)。
+        /// </summary>
+        public int PreviewLines { get; init; } = 50;
     }
 
     // 会话持久化配置(/save /sessions /resume 命令的落盘相关)

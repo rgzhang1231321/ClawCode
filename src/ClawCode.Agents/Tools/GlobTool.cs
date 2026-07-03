@@ -52,6 +52,10 @@ namespace ClawCode.Agents.Tools
             string? path = null,
             CancellationToken cancellationToken = default)
         {
+            if (string.IsNullOrWhiteSpace(pattern))
+            {
+                return "[Error] Glob requires a non-empty 'pattern' argument (e.g. '**/*.cs').";
+            }
             // (1) 解析 path(搜索根,默认 workspace 根)
             var access = _paths.ResolveDirectoryPath(path);
             // (2) 越界处理 —— 跟 Read/Write/Edit 一模一样的模式

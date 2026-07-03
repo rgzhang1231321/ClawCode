@@ -53,6 +53,21 @@ namespace ClawCode.Agents.Tools
             string newContent,
             CancellationToken cancellationToken = default)
         {
+            // 参数兜底:缺参时返回可恢复错误,不要让 ArgumentException/NullReferenceException 冒到上层
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return "[Error] EditFile requires a non-empty 'path' argument. " +
+                       "If you don't know the file path, use Glob/Grep first to locate it, or ask the user.";
+            }
+            if (string.IsNullOrEmpty(oldContent))
+            {
+                return "[Error] EditFile requires a non-empty 'oldContent' argument. Read the file first and provide an exact unique match.";
+            }
+            if (newContent is null)
+            {
+                return "[Error] EditFile requires a non-null 'newContent' argument.";
+            }
+
             // (1) 解析路径(归一化 + 越界判断)—— 跟 Read/Write 一模一样的入口
             var access = _paths.ResolveFilePath(path);
             // (2) 越界处理 —— 跟 Read/Write 一模一样的模式

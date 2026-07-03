@@ -86,6 +86,15 @@ namespace ClawCode.Agents.Tools
             {
                 return FormatBlocked(command, decision.Reason);
             }
+            // 拦截 `~` 路径 —— 在 Windows 上 bash 通常是 WSL/git-bash,
+            //   `~` 在 WSL bash 里解析为 /home/<user>(Linux 家目录),跟 workspace 的 Windows 路径不互通,
+            //   LLM 写文件会落进 WSL 文件系统,后续工具调不到
+            // 反斜杠转义的 \~ 视为合法(shell 取消 ~ 的特殊含义)
+            if (ContainsUnescapedTilde(command))
+            {
+                return $"[Blocked] bash: command contains '~' which on Windows resolves to WSL home ({System.Environment.GetEnvironmentVariable("HOME") ?? "/home/<user>"}), " +
+                       "not the workspace. Use a workspace-relative path (e.g. ./scripts/x.py) or a Windows absolute path (e.g. C:\\Users\\<user>\\...).";
+            }
             // (2) Ask → 必须问用户
             //    approval 没注册 → 拒绝(安全默认:宁愿不跑也别裸奔)
             //    跟 ClawAgent 一致:"anyone who wants 'always ask or die' must register an always-deny callback"
@@ -272,6 +281,23 @@ namespace ClawCode.Agents.Tools
         private static string FormatBlocked(string command, string? reason)
         {
             return $"[Blocked] bash: {command}\nReason: {reason ?? "policy denied"}";
+        }
+
+        // 检测命令里的未转义 `~`(用于在 Windows 上拦截 WSL 家目录解析)
+        //   \\~ 算转义(shell 取消特殊含义)→ 跳过
+        //   ~ 出现在双引号内也算(shell 会扩展,跟未转义一样)→ 视为危险
+        //   简化判断:任何"前一个字符不是 \"的 ~"都拦截
+        //   会有误报(如正则 /foo~bar/),但 LLM 在 Bash 里用 ~ 做正则锚点极少见,
+        //   而且 grep -E '~pattern' 可以用 grep -- '~pattern' 替代,影响小
+        private static bool ContainsUnescapedTilde(string command)
+        {
+            for (var i = 0; i < command.Length; i++)
+            {
+                if (command[i] != '~') continue;
+                if (i > 0 && command[i - 1] == '\\') continue;
+                return true;
+            }
+            return false;
         }
 
         // 格式化"跑完"输出

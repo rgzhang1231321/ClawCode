@@ -44,6 +44,13 @@ namespace ClawCode.Agents.Tools
             int? limit = null,
             CancellationToken cancellationToken = default)
         {
+            // 参数兜底:path 缺失 → 明确报错,避免空调用被上游当成无效请求导致 400
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return "[Error] ReadFile requires a non-empty 'path' argument. " +
+                       "If you don't know the file path, use Glob/Grep first to locate it, or ask the user.";
+            }
+
             // 1. 解析路径
             var access = _paths.ResolveFilePath(path);
             // 2. 越界处理
@@ -79,22 +86,30 @@ namespace ClawCode.Agents.Tools
             // 单遍流式:边读边计数,只 buffer [startIndex, startIndex+readCount) 区间的行
             //   File.ReadLines 是惰性 IEnumerable,foreach 逐行拉,不全量进内存
             //   collected 只存我们要的那几行 → 10GB 文件 limit=10 也只占 10 行内存
+            //
+            //   重试包装:Windows 上文件经常被 VS / AV / OneDrive 临时锁住,
+            //   首次读抛 IOException 是瞬时的,等 200ms 再试大概率好。3 次仍失败才当真错
             var collected = new List<string>();
             var totalLines = 0;
             try
             {
-                foreach (var line in File.ReadLines(resolvedPath))
+                await RetryHelper.ExecuteWithRetryAsync<bool>(_ =>
                 {
-                    // 落在 [startIndex, startIndex+readCount) 区间 → 收进来
-
-                    if(totalLines >= startIndex && collected.Count < readCount)
+                    collected.Clear();
+                    totalLines = 0;
+                    foreach (var line in File.ReadLines(resolvedPath))
                     {
-                        collected.Add(line);
+                        // 落在 [startIndex, startIndex+readCount) 区间 → 收进来
+                        if (totalLines >= startIndex && collected.Count < readCount)
+                        {
+                            collected.Add(line);
+                        }
+                        totalLines++;
+                        // 已经收够 readCount 行,但还要继续数完 totalLines
+                        // 若不需要准确 totalLines 可以在这里 break —— 但 LLM 要总行数判断能否翻页,所以数完
                     }
-                    totalLines++;
-                    // 已经收够 readCount 行,但还要继续数完 totalLines
-                    // 若不需要准确 totalLines 可以在这里 break —— 但 LLM 要总行数判断能否翻页,所以数完
-                }
+                    return Task.FromResult(true);
+                }, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             catch (IOException ex)
             {

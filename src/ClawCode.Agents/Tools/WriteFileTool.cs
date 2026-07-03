@@ -37,6 +37,20 @@ namespace ClawCode.Agents.Tools
             [Description("The complete text content to write into the file.")]
             string content, CancellationToken cancellationToken = default)
         {
+            // 0) 参数兜底:path / content 缺失 → 明确报错,而不是让异常冒上去触发后续 400
+            //   LLM 偶尔会传 null 或空字符串,不拦下来一路抛到上层会让上游 API 直接拒绝请求
+            //   拦在这里 → LLM 收到清晰的 [Error] 反馈,可以重新决策(询问用户 / 改用 Edit)
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return "[Error] WriteFile requires a non-empty 'path' argument. " +
+                       "If you don't know the target path, ask the user via AskUserQuestion or describe what you're about to do and stop the turn.";
+            }
+            if (content is null)
+            {
+                return "[Error] WriteFile requires a non-null 'content' argument. " +
+                       "If you don't have the content yet, gather it first (AskUserQuestion, ReadFile, etc.) before calling WriteFile.";
+            }
+
             // ===== 第 1 步:路径解析(同 ReadFileTool) =====
             var access = _paths.ResolveFilePath(path);
 

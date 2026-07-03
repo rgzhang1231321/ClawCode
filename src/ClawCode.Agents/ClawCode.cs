@@ -123,6 +123,9 @@ namespace ClawCode.Agents
             // tagBuf 跨 chunk 累积:chunk 边界可能正好切在 "<thi" 这种半截标签
             var inThink = false;
             var tagBuf = new StringBuilder();
+            // 泄漏工具调用解析的跨 chunk 缓冲:模型偶尔把内部 XML 当文本流,需要状态机续接半截块
+            // null 表示没未完成块;非 null 表示上次尾巴含未闭合的 <tool_call>
+            string? leakedPending = null;
 
             var message = new ChatMessage(ChatRole.User, userMessage);
             await foreach (var update in _innerAgent.RunStreamingAsync(message, _session, cancellationToken: cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
@@ -134,9 +137,19 @@ namespace ClawCode.Agents
                         //MAF 流式返回的是 AgentResponseUpdate,它有一个 Contents 属性 —— 一帧里可能塞多个内容(text + 工具调用 + usage + reasoning + ...)。
                         //TextContent 拆 <think> 标签后走 Text / Reasoning 两条 chunk;UsageContent 转 Usage chunk 给渲染层实时显示
                         case TextContent text when !string.IsNullOrEmpty(text.Text):
-                            // 拆 <think>...</think>:同一段 TextContent 可能含多段(reasoning↔正文切换)
+                            // (1) 先剥掉模型意外泄漏的 <tool_call><invoke>...</tool_call> 块
+                            //   兜底适配:某些模型(MiniMax 等)偶尔会把它内部 native XML 工具调用格式
+                            //   当成文本流式输出,OpenAI 协议下 MAF 看不到这些块当工具调用
+                            //   剥掉后:从剥离产物里提取工具名 + 参数,合成 ToolCall chunk 给渲染层
+                            //   MAF 不会执行这些合成调用 —— LLM 需下一轮用 OpenAI tool_calls 重新调
+                            var (cleanedText, leakedCalls) = LeakedToolCallParser.Process(text.Text, ref leakedPending);
+                            foreach (var leakedCall in leakedCalls)
+                            {
+                                yield return leakedCall;
+                            }
+                            // (2) 拆 <think>...</think>:同一段 TextContent 可能含多段(reasoning↔正文切换)
                             //   解析后逐段 yield —— 渲染层拿到的就是分类好的流,不用自己再判标签
-                            foreach (var seg in ParseThinkSegments(text.Text, ref inThink, tagBuf))
+                            foreach (var seg in ParseThinkSegments(cleanedText, ref inThink, tagBuf))
                             {
                                 if (seg.IsReasoning)
                                 {
