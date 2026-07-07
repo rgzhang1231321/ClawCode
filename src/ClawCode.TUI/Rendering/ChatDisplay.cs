@@ -11,8 +11,12 @@ namespace ClawCode.TUI.Rendering
     /// 从静态类改成实例类:① 后续要注入到 ChatLoop(Step 3) ② 持有预建的 Style/颜色常量。
     /// 核心升级:LLM 回复走 AnsiConsole.Live(panel) —— 一个带边框的 Panel 随流式吐字实时重绘,
     /// 不再是逐字平铺。工具调用/结果在 Live 区域上方追加单行(对标 ClawAgent)。
+    ///
+    /// Phase 21:去掉 `sealed` + 把关键渲染方法标记 `virtual` —— 单元测试场景下需要派生
+    /// TestChatDisplay 重写这些方法,把 AnsiConsole 输出拦截成内存列表,避免污染 dotnet test 输出
+    /// 也避免 AnsiConsole.Prompt 阻塞 stdin(测试用 queue 喂入)。
     /// </remarks>
-    public sealed class ChatDisplay : IChatRenderer
+    public class ChatDisplay : IChatRenderer
     {
         // 颜色用真彩 Color(R,G,B),比命名色 [green] 更可控(跟 ClawAgent 一套配色)
         private static readonly Color AssistantColor = new(154, 206, 127);  // LLM 绿
@@ -27,7 +31,8 @@ namespace ClawCode.TUI.Rendering
 
         // 启动欢迎屏 —— 对标 Claude Code CLI:大字 logo + 圆角 Panel + 彩色上下文
         //   info 里的字段都可能为空(model 没配 / workspace 用当前目录),空的用占位符兜底,不留空行
-        public void RenderWelcome(WelcomeInfo info)
+        //   Phase 21 测试桩:virtual —— TestChatDisplay override 后跳过 Spectre.Console 渲染
+        public virtual void RenderWelcome(WelcomeInfo info)
         {
             // 大字 logo:FigletText 把 AppName 渲染成 ASCII 大字,暖橙色(跟 ✻ 一套)
             //   窄终端下 Figlet 会自己换行/截断,不额外处理
@@ -96,7 +101,11 @@ namespace ClawCode.TUI.Rendering
         //     - 取消后 leak 的 promptTask 还持锁,主线程 RenderGoodbye 拿不到锁 → 死锁
         //   接受极小概率 trace 行插在用户输入中(pump 写一行就几微秒,用户几乎无感)
         //   锁严格用于"主线程其他写" + "pump" 的竞争,主线程自己的 Prompt 不参与
-        public async Task<string> PromptUserInput(CancellationToken ct = default)
+        //
+        //   Phase 21 测试桩:override PromptUserInput 后可以完全跳过 AnsiConsole.Prompt 阻塞
+        //   —— 实测 AnsiConsole.Prompt 在没有真实 TTY 的 dotnet test runner 里要么直接 EOF
+        //   要么 hang 死,无法驱动测试。
+        public virtual async Task<string> PromptUserInput(CancellationToken ct = default)
         {
             var promptTask = Task.Run(() => AnsiConsole.Prompt(new TextPrompt<string>("[bold green]❯[/] ").AllowEmpty()));
             var completed = await Task.WhenAny(
@@ -116,7 +125,9 @@ namespace ClawCode.TUI.Rendering
         //   思考内容默认隐藏,回合结束显示提示,用户可通过 /reason 查看。
         //   回合结束时打印 token 汇总一行。
         //   不持 ConsoleGate.Sync 以外的锁:trace pump 写一行就几微秒,用户几乎无感。
-        public async Task RenderStreamingAsync(
+        //
+        //   Phase 21 测试桩:override 后不再走 AnsiConsole.Write/MarkupLine —— 直接把 chunk 收到内存列表
+        public virtual async Task RenderStreamingAsync(
             IAsyncEnumerable<AgentStreamChunk> stream,
             CancellationToken ct = default)
         {
@@ -147,7 +158,11 @@ namespace ClawCode.TUI.Rendering
                                     if (hadReasoning)
                                         AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
                                 }
-                                AnsiConsole.Write(t.Content);
+                                // 用 Markup 不用 Write —— LLM 输出里常见 { / } 字符(JSON 示例 / 代码片段),
+                                // AnsiConsole.Write(string) 在新版 Spectre 里走 IFormattable 路径,会把 {0} 当占位符解析,
+                                // 一旦 LLM 输出形如 "the { key: value }" 之类就抛 FormatException("Expected an ASCII digit")
+                                // Markup 只把 [...] 当颜色/样式标签解析,{ / } 是字面量 —— 安全
+                                AnsiConsole.Write(new Markup(t.Content));
                             }
                             break;
 
@@ -184,6 +199,20 @@ namespace ClawCode.TUI.Rendering
                             hadUsage = true;
                             break;
 
+                        case AgentStreamChunk.AutoRetry ar:
+                            // 渲染层插一条"正在重试"状态条,让用户知道为啥这条响应比平时慢、为啥有两次 ToolCall/ToolResult 对
+                            //   浅紫色 + emoji 让它跟普通 text/result 在视觉上明显区分
+                            //   Spectre.Console 的 Markup 把 [...] 当成样式/颜色标签解析 —— "Auto-Retry" 里有 -
+                            //   跟 rgb(...) 颜色语法冲突 → 抛 InvalidOperationException("Could not find color")
+                            //   修法:把 "[Auto-Retry]" 当成 literal 字符串字面量输出(用 [[ ]] 转义)或者
+                            //   用 rgb 颜色 + Emoji 后只输出 literal 文本(不要 [Auto-Retry] 这种语法)。
+                            //   这里选最简方案:去掉 [Auto-Retry] 字面 label,改用 emoji + 一句中文短文。
+                            lock (ConsoleGate.Sync)
+                            {
+                                AnsiConsole.MarkupLine($"[rgb(180,140,220)]🔁 Auto-Retry: {Markup.Escape(ar.Reason)}[/]");
+                            }
+                            break;
+
                         case AgentStreamChunk.TurnComplete:
                             break;
                     }
@@ -204,7 +233,7 @@ namespace ClawCode.TUI.Rendering
             }
         }
 
-        public void RenderLastReasoning()
+        public virtual void RenderLastReasoning()
         {
             lock (ConsoleGate.Sync)
             {
@@ -223,7 +252,7 @@ namespace ClawCode.TUI.Rendering
             }
         }
 
-        public void RenderError(string message)
+        public virtual void RenderError(string message)
         {
             lock (ConsoleGate.Sync)
             {
@@ -234,12 +263,12 @@ namespace ClawCode.TUI.Rendering
                 }
             }
         }
-        public void RenderGoodbye()
+        public virtual void RenderGoodbye()
         {
             lock (ConsoleGate.Sync)
                 AnsiConsole.MarkupLine("[mediumpurple]再见![/]");
         }
-        public void RenderSystemInfo(string message)
+        public virtual void RenderSystemInfo(string message)
         {
             lock (ConsoleGate.Sync)
                 AnsiConsole.MarkupLine("[grey]{0}[/]", Markup.Escape(message));
@@ -248,7 +277,7 @@ namespace ClawCode.TUI.Rendering
         // /tools [filter] —— filter 为空列全部;非空按工具名子串过滤(大小写不敏感)
         //   maxRows:超过则截断,末尾打 footer("显示 N/M 个工具")—— 防 MCP 加载 100+ 工具刷屏
         //   showDescription:false 时只列工具名(更紧凑)
-        public void RenderTools(IReadOnlyList<AIFunction> tools, string? filter, int maxRows, bool showDescription)
+        public virtual void RenderTools(IReadOnlyList<AIFunction> tools, string? filter, int maxRows, bool showDescription)
         {
             if (tools.Count == 0)
             {
@@ -303,7 +332,7 @@ namespace ClawCode.TUI.Rendering
 
         // /tool <name> —— 单个工具详情:名字 + 描述 + 入参 JSON Schema
         //   JsonSchema 是 AIFunction 暴露的入参契约(JsonElement),原样美化打印给用户看该传什么
-        public void RenderToolDetail(AIFunction tool)
+        public virtual void RenderToolDetail(AIFunction tool)
         {
             lock (ConsoleGate.Sync)
             {

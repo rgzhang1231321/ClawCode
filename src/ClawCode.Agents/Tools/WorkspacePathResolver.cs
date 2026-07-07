@@ -9,15 +9,21 @@ namespace ClawCode.Agents.Tools
     /// 5 个文件工具(Read/Write/Edit/Glob/Grep)共用,每个工具在构造函数注入同一个实例。
     /// </summary>
     /// <remarks>
-    /// 严格模式(<c>strictMode=true</c>):越界直接抛 <see cref="UnauthorizedAccessException"/>,
+    /// 严格模式(<c>strictMode=true</c>)两种触发:
+    ///   (1) 越界(location-based)—— 路径解析后落在 workspace 外,直接抛 <see cref="UnauthorizedAccessException"/>
+    ///   (2) 敏感路径(content-based,见 <see cref="ClawCode.Core.Security.SensitivePathMatcher"/>)
+    ///       —— 路径形态命中 SSH key / .env / id_rsa 等模式,无论是否越界,直接抛
     /// 用于对安全敏感的部署(Gateway 默认配置)。
     /// 非严格模式(默认):越界用 <see cref="PathAccessResult.IsOutsideWorkspace"/>=true 返回,
-    /// 由调用方决定后续动作(通常是问 <see cref="IFrameworkApprovalCallback"/>)。
+    /// 敏感路径命中走 <see cref="IFrameworkApprovalCallback.RequestOutsideWorkspaceAccessAsync"/>,
+    /// 由调用方决定后续动作。
     /// </remarks>
     internal sealed class WorkspacePathResolver
     {
-        // 这两行是漏掉的 public 属性 —— ReadFileTool 通过 _paths.WorkspaceRoot 拿值
+        // WorkspaceRoot 暴露成 public —— 各工具在错误信息里读 _paths.WorkspaceRoot 显示给 LLM/用户
         public string WorkspaceRoot => _workspaceRoot;
+        // StrictMode 暴露成 public —— 各工具在敏感路径/content-based 检查时复用同一份配置
+        //   避免每个工具都把 strictMode 字段单独存一份
         public bool StrictMode => _strictMode;
 
         private readonly string _workspaceRoot;

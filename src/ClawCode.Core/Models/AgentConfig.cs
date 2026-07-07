@@ -46,5 +46,27 @@ namespace ClawCode.Core.Models
         /// </summary>
         public bool? StrictWorkspace { get; set; }
 
+        /// <summary>
+        /// Agent 身份(显示名/风格/擅长领域/语言),由 <see cref="ClawCode.Agents.PromptEngineering.SystemPromptBuilder"/>
+        /// 注入到 SystemInstruction 尾部。默认 new <see cref="AgentIdentity"/>()。
+        /// 字段不持久化,每次启动按 DI/env var 重置。
+        /// </summary>
+        public AgentIdentity Identity { get; set; } = new AgentIdentity();
+
+        /// <summary>
+        /// 工作区上下文(协作者/项目名/标签),由 SystemPromptBuilder 注入到 SystemInstruction。
+        /// 默认 new <see cref="WorkspaceContext"/>()。Program.cs 装配期可从 workspaceRoot 自动检测 ProjectName。
+        /// </summary>
+        public WorkspaceContext Workspace { get; set; } = new WorkspaceContext();
+
+        /// <summary>
+        /// 技能目录(Skill 扫描结果)—— Program.cs 装配期从 SkillRuntime.BuildCatalog 生成,
+        /// 由 SystemPromptBuilder 拼到 SystemInstruction 里。
+        /// Phase 15 后:从 Program.cs 下沉到 AgentFactory.Create 内部使用,
+        /// 字段仍放在 AgentConfig 透传(Program.cs 负责算,AgentFactory 负责拼)。
+        /// 空串 = 不附加段。
+        /// </summary>
+        public string SkillCatalog { get; set; } = "";
+
     }
 }

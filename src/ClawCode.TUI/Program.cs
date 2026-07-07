@@ -1,11 +1,16 @@
 ﻿using ClawCode.Agents;
 using ClawCode.Agents.Extensions;
+using ClawCode.Agents.Memory;
 using ClawCode.Agents.Skills;
+using ClawCode.Agents.Subagent;
 using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
+using ClawCode.Core.Memory;
 using ClawCode.Core.Models;
 using ClawCode.Core.Observability;
+using ClawCode.Core.Security;
 using ClawCode.TUI.Approval;
+using ClawCode.TUI.Checkpoints;
 using ClawCode.TUI.Configuration;
 using ClawCode.TUI.Rendering;
 using Microsoft.Extensions.AI;
@@ -70,13 +75,22 @@ namespace ClawCode.TUI
             // 把 trace 一起传进去 —— 审批前后 publish AwaitingApproval/ApprovalResolved 事件
             //   trace panel 看得到"等待审批"和"审批结果",用户视角上下文更完整
             IFrameworkApprovalCallback approvalCallback = new TuiApprovalCallback(workspaceAccess, trace);
+            // Phase Y1:policy 加 workspaceRoot 注入
+            //   通配规则 "Write(*)" / "Edit(*)" 会自动要求目标路径在 workspace 内
+            //   用户配 "Write(/etc/**)" / "Write(/tmp/foo)" 这种精确规则不受影响
             ICommandPermissionPolicy shellPolicy = new ConfigurablePermissionPolicy(
                 allowRules: appConfig.Tools.Allow,
-                denyRules: appConfig.Tools.Deny);
+                denyRules: appConfig.Tools.Deny,
+                workspaceRoot: appConfig.Workspace.Root,
+                strictMode: appConfig.Workspace.StrictMode);
             IProcessRunner processRunner = new SystemProcessRunner();
 
             // ============== 5. 造 AgentFactory ==============
-            var factory = new AgentFactory(chatClient, trace, approvalCallback);
+            // IncludeDetailedErrors 走配置开关(默认 false,生产安全)
+            //   开发期可设 "Debug": { "IncludeDetailedErrors": true } 打开
+            //   或 env var: $env:DEBUG__INCLUDE_DETAILED_ERRORS=true
+            var includeDetailedErrors = appConfig.Debug.IncludeDetailedErrors;
+            var factory = new AgentFactory(chatClient, trace, approvalCallback, includeDetailedErrors);
 
             // ============== 6. 造 AgentConfig(含 tools) ==============
             // workspaceRoot 优先用配置文件的,空则用当前目录
@@ -87,8 +101,12 @@ namespace ClawCode.TUI
             // strictMode 直接读配置,不再硬编码 false
             //   true → 工具碰到越界路径直接抛 UnauthorizedAccessException(无人工审批)
             //   false → 工具碰到越界路径走 IFrameworkApprovalCallback 让用户确认
+            // sensitiveMatcher:把 SecuritySensitivePatterns(用户配置)并入默认列表(SSH key / .env / id_rsa 等)
+            //   命中时无论是否越界,文件工具都走 approval(写更敏感,严格模式直接抛)
+            var sensitiveMatcher = new SensitivePathMatcher(appConfig.Tools.SecuritySensitivePatterns);
             var fileTools = DefaultTools.CreateFileToolSet(
-                workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode);
+                workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode,
+                permissions: shellPolicy, sensitivePaths: sensitiveMatcher);
             var shellTools = DefaultTools.CreateShellToolSet(
                 workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode,
                 permissions: shellPolicy, runner: processRunner);
@@ -124,6 +142,15 @@ namespace ClawCode.TUI
                 maxContentLength: appConfig.Web.MaxContentLength);
             allTools.AddRange(webTools);
 
+            // ============== 6.3.5 smart-explore 工具(Phase 19:tree-sitter 视图) ==============
+            //   跟 ReadFile 同款模板,共用 sensitivePaths(避免越界 / 敏感路径绕过)
+            //   LLM 用 explore 先看骨架,再按需 ReadFile 读细节 —— 节省 context
+            allTools.Add(DefaultTools.CreateExploreTool(
+                workspaceRoot: workspaceRoot,
+                approval: approvalCallback,
+                strictMode: appConfig.Workspace.StrictMode,
+                sensitivePaths: sensitiveMatcher));
+
             // ============== 6.4 TUI 专属交互工具 ==============
             // AskUserQuestion:让 LLM 在拿不准时把决策权交回用户(歧义澄清 / 方案选择)
             // PushNotification:长任务完成时弹桌面通知把用户拉回终端
@@ -132,6 +159,14 @@ namespace ClawCode.TUI
             // 这两行要在 MCP 加载之前(allTools 已经包含它们 → builtinNames 种子才会带进去)
             allTools.Add(AIFunctionFactory.Create(new ClawCode.TUI.Tools.AskUserQuestionTool().AskUserQuestionAsync));
             allTools.Add(AIFunctionFactory.Create(new ClawCode.TUI.Tools.PushNotificationTool().PushNotificationAsync));
+
+            // ============== 6.4.5 Phase 18:Task 工具(隔离子 agent) ==============
+            //   SubagentFactory 共享主 agent 的 chatClient(同底层 HTTP 连接) + trace(子 agent 事件能上 trace panel)
+            //   Task 工具走 ReadOnlyToolSet(只读工具白名单),子 agent 不能写文件/执行 shell
+            //   配默认 60s timeout,防止子 agent 跑飞挂住主 agent
+            //   includeDetailedErrors 走主配置开关(跟主 agent 一致,默认 false)
+            var subagentFactory = new SubagentFactory(chatClient, trace, includeDetailedErrors);
+            allTools.Add(TaskTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
 
             // ============== 6.5 加载 MCP 工具(启动期一次性) ==============
             // McpServers 是 Dictionary<string, McpServerConfig>,key 是 server 名字
@@ -179,23 +214,42 @@ namespace ClawCode.TUI
             // 构造技能目录并追加到 SystemInstruction:让 LLM 知道有哪些技能可用,
             //   以及如何通过 LoadSkill 工具加载
             var skillCatalog = skillRuntime.BuildCatalog(skills);
-            // 工作区信息:动态拼到系统提示词里,LLM 立刻知道绝对路径和 OS,不用先 pwd 摸索
-            //   跟 AgentSystemPrompt.Default 用 const 不同 —— 这段含运行时变量,只能在这里拼
-            //   LLM 拿到绝对路径后,自然倾向直接用 ./ 相对路径,不会再尝试 `cd ~` 跳到 WSL 家目录
-            var workspaceInfo =
-                $"\n\n当前环境:\n" +
-                $"- 操作系统: {Environment.OSVersion.VersionString}\n" +
-                $"- 工作区根目录(workspaceRoot): {workspaceRoot}\n" +
-                $"- 所有文件工具的相对路径都以这个目录为基准;绝对路径也优先用这个目录下的\n" +
-                $"- 除非用户有明确要求，否则优先再根目录或者用户指定的安全目录下操作文件";
-            var systemInstruction = AgentSystemPrompt.Default + workspaceInfo
-                + (skills.Count > 0 ? "\n\n" + skillCatalog : string.Empty);
 
+            // ============== 6.6.5 Phase B:长期记忆索引 + ReadMemory 工具 ==============
+            // Phase 15 后:memoryStore 不再在 Program.cs 拼索引/拼 prompt
+            //   索引构造 + 拼到 system prompt 的"## 长期记忆"段 都下沉到 AgentFactory.Create(config, memoryStore)
+            //   失败降级(空索引/暂无兜底)由工厂内部处理
+            // ReadMemory 工具只要 memoryStore 不为 null 就注册 —— 没记忆也允许 LLM 探查(返回 [Memory Not Found])
+            var memoryStore = new FileSystemMemoryStore(Path.Combine(configDir, "memory"));
+            allTools.Add(AIFunctionFactory.Create(new ReadMemoryTool(memoryStore).ReadMemoryAsync));
+
+            // ============== 6.7 身份 + 工作区上下文 ==============
+            // Phase A:用默认 AgentIdentity + 自动检测 ProjectName(从 workspaceRoot 目录名)
+            //   不引入 identity.json,不做 env var 覆盖(留 Phase A+ 扩展)
+            //   两个字段进入 AgentConfig,后续 /status 等命令也能读
+            var identity = new AgentIdentity();
+            var workspaceContext = new WorkspaceContext
+            {
+                ProjectName = Path.GetFileName(workspaceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            };
+
+            // Phase 20:把 AppConfig.Summarization 字符串("off"/"truncate"/"llm")转成枚举
+            //   解析失败(空 / 拼错)→ 降级到 Truncate(最稳,无 LLM 开销)
+            var summarization = ParseSummarization(appConfig.Summarization);
+
+            // Phase 15:不再在 Program.cs 直接调 SystemPromptBuilder.Build 拼 system instruction
+            //   AgentConfig.SystemInstruction 改成"base prompt" (AgentSystemPrompt.Default)
+            //   其它动态段(identity / workspace / skillCatalog / memoryIndex)由 AgentFactory.Create 内部拼
+            //   这样 memoryStore 才能下沉到 Agent 层"看得到"索引 —— Phase 15 的核心收益
             var config = new AgentConfig
             {
                 Id = AgentId.New(),                                  // 留空也能跑,这里显式生成
                 Name = "ClawCode",                                  // 跟 ClawAgent 默认 "ClawAgent" 对齐成项目名
-                SystemInstruction = systemInstruction,       // 固化在代码里,Phase 9 之后会从 appsettings 读
+                SystemInstruction = AgentSystemPrompt.Default,      // base 提示,AgentFactory 内拼动态段
+                Identity = identity,                          // Phase A 注入
+                Workspace = workspaceContext,                 // Phase A 注入
+                WorkspaceRoot = workspaceRoot,                // 装配期算出,工厂内拼到 Environment 段
+                SkillCatalog = skills.Count > 0 ? skillCatalog : string.Empty,   // 技能目录,空 = 不附加段
                 Tools = allTools
             };
 
@@ -205,6 +259,8 @@ namespace ClawCode.TUI
                 ? Path.Combine(configDir, "sessions")
                 : appConfig.Session.Directory;
             var sessionStore = new Persistence.SessionStore(sessionDir, appConfig.Session.MaxSaved);
+
+            // memoryStore 在 6.6.5 段已构造(本段之前),这里直接复用
 
             var display = new ChatDisplay();
             // 欢迎屏上下文:workspaceRoot/model/endpoint 都是装配期已知的值,tools 用最终合并后的数量
@@ -219,7 +275,11 @@ namespace ClawCode.TUI
                 McpToolCount = mcpSession.Tools.Count,
                 SkillCount = skills.Count
             };
-            var chatLoop = new ChatLoop(factory, display, tracePanel, trace, config, appConfig.Tools, sessionStore, welcome);
+            // Phase 20:决策日志存储 —— /checkpoint 命令落盘位置
+            //   默认 ~/.clawcode/checkpoints/,每个 checkpoint 一个 markdown 文件
+            //   跟 SessionStore/MemoryStore 同源(都在 configDir 下),逻辑边界清晰
+            var checkpointStore = new DecisionLogStore(Path.Combine(configDir, "checkpoints"));
+            var chatLoop = new ChatLoop(factory, display, tracePanel, trace, config, appConfig.Tools, sessionStore, welcome, memoryStore, checkpointStore, summarization);
 
             // ============== 8. Ctrl+C 用 CancellationToken 转发 ==============
             // 不用 exitRequested 标志位的原因:ct 能透传到 SendAsync,LLM 流能立即中断
@@ -244,6 +304,21 @@ namespace ClawCode.TUI
                 webHttp.Dispose();
             }
             return 0;
+        }
+
+        // Phase 20:把 AppConfig.Summarization 字符串("off"/"truncate"/"llm")转成 AgentFactory.SummarizationMode
+        //   解析失败(空 / 拼错 / 大小写错)→ 降级到 Truncate(最稳,无 LLM 开销)
+        //   不抛:配置错不能阻止 agent 启动
+        private static SummarizationMode ParseSummarization(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return SummarizationMode.Truncate;
+            return raw.Trim().ToLowerInvariant() switch
+            {
+                "off" => SummarizationMode.Off,
+                "truncate" => SummarizationMode.Truncate,
+                "llm" => SummarizationMode.Llm,
+                _ => SummarizationMode.Truncate,   // 兜底:未知值走 Truncate,稳
+            };
         }
     }
 }

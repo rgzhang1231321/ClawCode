@@ -12,9 +12,15 @@ namespace ClawCode.TUI.Configuration
         public SessionConfig Session { get; init; } = new();
         public WebConfig Web { get; init; } = new();
         public SkillsConfig Skills { get; init; } = new();
+        public DebugConfig Debug { get; init; } = new();
         // McpServers 用 Dictionary<string, McpServerConfig> 而不是 List:
         //   JSON 形态 {"name": {...}} 是 dict,key 就是 server 名字(贴 Claude Desktop 标准)
         public Dictionary<string, McpServerConfig> McpServers { get; init; } = new();
+        // Phase 20:会话历史压缩策略。字符串而不是 enum —— 跟 ConfigurationKeyName
+        //   模式对齐(appsettings.json 写字符串,ConfigurationBuilder 反射绑定)
+        //   合法值: "off" | "truncate" | "llm"
+        //   解析失败 → 降级到 "truncate"(走 TruncatingChatReducer,行为最稳)
+        public string Summarization { get; init; } = "truncate";
     }
 
     public sealed record LLMConfig
@@ -38,12 +44,30 @@ namespace ClawCode.TUI.Configuration
         public bool StrictMode { get; init; } = false;
     }
 
+    // 开发/调试开关 —— 控制框架内部细节回灌给 LLM 的开关
+    //   IncludeDetailedErrors:工具异常时把 stack trace / 内部路径喂给 LLM
+    //     true = 开发期调试方便(LLM 看到详细错误能更好诊断)
+    //     false = 生产安全(只回简短错误,防泄漏内部结构/路径)
+    //     对应 UseFunctionInvocation.IncludeDetailedErrors
+    public sealed record DebugConfig
+    {
+        // 默认 false:绝对不要在用户没主动打开的情况下把内部细节喂给 LLM
+        public bool IncludeDetailedErrors { get; init; } = false;
+    }
+
     public sealed record ToolsConfig
     {
         // Allow/Deny 规则格式 "ToolName(pattern)"
         // 默认空列表 —— 如果 appsettings 和 env var 都没配,所有工具行为都走 Ask(由 AllowAllPolicy 兜底)
         public List<string> Allow { get; init; } = new();
         public List<string> Deny { get; init; } = new();
+
+        /// <summary>
+        /// 额外敏感路径 pattern(glob 风格),与 <see cref="ClawCode.Core.Security.SensitivePathMatcher.DefaultPatterns"/> 取并集。
+        /// 命中时无论是否越界,文件工具都会走 approval(写更敏感,严格模式直接抛)。
+        /// 留空 = 只用默认列表(SSH key / AWS / .env / id_rsa 等)。
+        /// </summary>
+        public List<string> SecuritySensitivePatterns { get; init; } = new();
 
         /// <summary>
         /// RunScript 工具配置:解释器白名单 + 超时 + 预览行数。
@@ -70,7 +94,7 @@ namespace ClawCode.TUI.Configuration
         /// Windows 用户通常把 "python3" 换成 "python"。
         /// 留空 = 拒绝所有解释器,等价于禁用 RunScript 工具。
         /// </summary>
-        public List<string> AllowedInterpreters { get; init; } = new() { "python3", "node", "pwsh" };
+        public List<string> AllowedInterpreters { get; init; } = new() { "python3", "node", "pwsh", "python" };
 
         /// <summary>
         /// LLM 未指定 timeoutMs 时使用的默认超时(毫秒)。

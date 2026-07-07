@@ -15,9 +15,21 @@ namespace ClawCode.Agents.Tools.Ast
     {
         // OrdinalIgnoreCase:C#/.CS/.Cs 都认
         // value 是 ILanguageParser 实例 —— 每语言单例(内部 Parser/QueryCache 都是 static 或 thread-safe)
+        // Phase 4:加 Python
+        // Phase 5.1:加 JavaScript(.js + .jsx 共享一个 parser)
+        // Phase 5:加 TypeScript + TSX(TS/TSX 各自一个 parser,extractor 共享)
+        // Phase 7:加 Java
+        // Phase 6:加 Go
         private static readonly Dictionary<string, ILanguageParser> _byExtension = new(StringComparer.OrdinalIgnoreCase)
         {
             [".cs"] = new CSharpAstParser(),
+            [".py"] = new PythonAstParser(),
+            [".js"] = new JavaScriptAstParser(),
+            [".jsx"] = new JavaScriptAstParser(),
+            [".ts"] = new TypeScriptAstParser(),
+            [".tsx"] = new TsxAstParser(),
+            [".java"] = new JavaAstParser(),
+            [".go"] = new GoAstParser(),
         };
 
         /// <summary>

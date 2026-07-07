@@ -24,9 +24,11 @@ namespace ClawCode.Agents
         public ValueTask<ToolApprovalDecision> RequestOutsideWorkspaceAccessAsync(
             string operation,
             string path,
-            CancellationToken cancellationToken)
+            string? diffPreview = null,
+            CancellationToken cancellationToken = default)
         {
             // Approved=true 不带 Reason —— 通过就是通过,无需解释
+            // diffPreview 在 DefaultApprovalCallback 下被忽略(没 UI 展示)
             return new ValueTask<ToolApprovalDecision>(new ToolApprovalDecision(true));
         }
     }

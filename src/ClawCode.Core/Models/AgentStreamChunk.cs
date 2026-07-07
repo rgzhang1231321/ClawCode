@@ -45,6 +45,12 @@ namespace ClawCode.Core.Models
         /// </summary>
         public sealed record TurnComplete:AgentStreamChunk;
 
+        /// <summary>
+        /// 模型刚才把工具调用泄漏成 native XML,运行时合成失败 ToolResult 后正通知 LLM 重试。
+        /// 渲染层显示 "[Auto-Retry]" 状态条,告诉用户发生了什么。
+        /// Reason 简述为什么会重试(首轮泄漏 / 第二次仍泄漏 等),不携带 LLM 原始内容(已剥)。
+        /// </summary>
+        public sealed record AutoRetry(string Reason) : AgentStreamChunk;
     }
 
 }

@@ -1,4 +1,5 @@
 ﻿using ClawCode.Core.Observability;
+using ClawCode.Core.Security;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -37,11 +38,21 @@ namespace ClawCode.Agents.Tools
         // 跟 Read/Write/Edit 完全一样的模板:实例 + 构造注入
         private readonly WorkspacePathResolver _paths;
         private readonly IFrameworkApprovalCallback? _approval;
+        // ignore filter:挡 bin/ obj/ node_modules/ .git/ 等噪音(LLM 用 Glob 搜代码时不需要看到这些)
+        //   构造时一次性读 .gitignore + .clawcodeignore + 内置默认
+        //   workspaceRoot 为空时退到 Environment.CurrentDirectory(IgnoreFilter.WithDefaults 自己处理)
+        private readonly IgnoreFilter _ignoreFilter;
+        // 敏感路径探测:对搜索根(目录)做 content-based 检查
+        //   跟 ReadFileTool 一样:命中走 approval,严格模式直接抛
+        //   命中整个搜索根(例如搜 ~/.aws)比命中单文件更危险 —— 一次列完所有凭据
+        private readonly SensitivePathMatcher? _sensitive;
 
-        public GlobTool(string? workspaceRoot = null, IFrameworkApprovalCallback? approval = null, bool strictMode = false)
+        public GlobTool(string? workspaceRoot = null, IFrameworkApprovalCallback? approval = null, bool strictMode = false, SensitivePathMatcher? sensitivePaths = null)
         {
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
+            _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
+            _sensitive = sensitivePaths;
         }
 
         [Description("Find files matching a glob pattern. Supports * (any chars except /), ** (any chars including /), and ? (single char). Returns paths relative to the search path.")]
@@ -58,28 +69,35 @@ namespace ClawCode.Agents.Tools
             }
             // (1) 解析 path(搜索根,默认 workspace 根)
             var access = _paths.ResolveDirectoryPath(path);
-            // (2) 越界处理 —— 跟 Read/Write/Edit 一模一样的模式
-            if (access.IsOutsideWorkspace)
+            // (2) 越界读 —— 直接放行,不审批(Phase Y4:越界读不用审批,跟 ReadFileTool 同款)
+            //   Glob 只列文件名,不读内容,安全风险更低
+            var searchRoot = access.Path;
+            // (2.5) 敏感路径探测 —— 搜索根本身在敏感位置(例如 ~/.aws)→ 拦,哪怕只列文件名
+            //   content-based 越界也拦,跟 ReadFileTool 同款
+            if (_sensitive?.IsSensitive(searchRoot) == true)
             {
+                if (_paths.StrictMode)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Refusing to enumerate sensitive path '{path}' in strict mode.");
+                }
                 if (_approval is null)
                 {
-                    return $"[Access Denied] Path '{path ?? "(workspace root)"}' is outside workspace root '{_paths.WorkspaceRoot}' and no approval callback is registered.";
+                    return $"[Access Denied] Path '{path}' matches a sensitive-path pattern and no approval callback is registered.";
                 }
-                // operation="glob":UI/审计据此区分这次操作的类型(跟 "read"/"write"/"edit" 平级)
-                var decision = await _approval.RequestOutsideWorkspaceAccessAsync("glob", access.Path, cancellationToken).ConfigureAwait(false);
-                if (!decision.Approved)
+                var sensDecision = await _approval.RequestOutsideWorkspaceAccessAsync("glob-sensitive", searchRoot, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (!sensDecision.Approved)
                 {
-                    return $"[Access Denied] {decision.Reason ?? "user denied access to path outside workspace"}";
+                    return $"[Access Denied] {sensDecision.Reason ?? $"sensitive path '{path}' denied"}";
                 }
             }
-            var searchRoot = access.Path;
             // (3) 检查搜索根是否存在 —— path 解析过了但物理上可能不存在
             if (!Directory.Exists(searchRoot))
             {
                 return $"[Directory not found] {searchRoot}";
             }
             // (4) 编译 glob 模式 → 正则
-            var regex = GlobToRegex(pattern);
+            var regex = GlobMatcher.Compile(pattern);
             // (5) 递归枚举 —— EnumerationOptions 是新 API(.NET Core 3.0+),精细控制
             //   RecurseSubdirectories=true:递归子目录
             //   IgnoreInaccessible=true:撞到无权限目录(如 system32)安静跳过,不抛
@@ -96,6 +114,11 @@ namespace ClawCode.Agents.Tools
                 // 转成相对搜索根的路径(去掉 searchRoot 前缀,统一用 / 分隔)
                 //   Windows 路径用 \,Linux 用 / —— 统一成 / 让 LLM 看到的格式跨平台稳定
                 var relativePath = Path.GetRelativePath(searchRoot, file).Replace('\\', '/');
+                // ignore filter 过滤 —— bin/ obj/ node_modules/ 等跳过
+                if (_ignoreFilter.ShouldIgnore(relativePath))
+                {
+                    continue;
+                }
                 if (regex.IsMatch(relativePath))
                 {
                     results.Add(relativePath);
@@ -111,39 +134,6 @@ namespace ClawCode.Agents.Tools
                 return $"No files found matching pattern '{pattern}' in {searchRoot}.";
             }
             return $"Found {results.Count} files matching '{pattern}' in {searchRoot}:\n" + string.Join("\n", results);
-        }
-
-        // =====================================================================
-        // Glob → Regex 转换
-        //   **/  → (.*/)?    零或多个目录(含尾随 /)
-        //   **   → .*         任意字符
-        //   *    → [^/]*      任意非 / 字符
-        //   ?    → .          单个字符
-        //   其他 → 字面量(regex 元字符要转义)
-        // =====================================================================
-        // 关键技巧:用 \x00/\x01/\x02/\x03 做"占位符"
-        //   步骤 1:把 glob 通配符替换成占位符(占位符是控制字符,正常文件名里没有)
-        //   步骤 2:Regex.Escape 转义所有 regex 元字符(占位符不在元字符列表里,安全)
-        //   步骤 3:把占位符换回真正的 regex 片段
-        // 这样既不会把 * 错误地转义成 \*,又能处理 .( [ 这些 regex 元字符
-        // 顺序敏感:**/ 必须先于 ** 替换(否则 **/ 会被分成两个 ** + /)
-        private static Regex GlobToRegex(string pattern)
-        {
-            var normalized = pattern
-                .Replace("**/", "\x00")  // 必须先于 ** 替换
-                .Replace("**", "\x01")
-                .Replace("*", "\x02")
-                .Replace("?", "\x03");
-
-            var escaped = Regex.Escape(normalized);
-
-            var regexPattern = escaped
-                .Replace("\x00", "(.*/)?")
-                .Replace("\x01", ".*")
-                .Replace("\x02", "[^/]*")
-                .Replace("\x03", ".");
-
-            return new Regex("^" + regexPattern + "$", RegexOptions.Compiled);
         }
     }
 }

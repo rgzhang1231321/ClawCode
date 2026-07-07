@@ -80,11 +80,20 @@ namespace ClawCode.TUI.Approval
 
             var line = await ReadLineCancellableAsync(cancellationToken).ConfigureAwait(false);
             // 审批后 publish ApprovalResolved:让 trace panel 知道结果(放行/拒绝)
+            var approved = line?.Trim().ToLowerInvariant() == "y";
             if (_trace is not null)
             {
-                _ = _trace.PublishAsync(new ApprovalResolved(toolName, line?.Trim().ToLowerInvariant() == "y"));
+                _ = _trace.PublishAsync(new ApprovalResolved(toolName, approved));
+                // Phase C:publish DecisionRecorded —— 审批点是人类最关注的"决策事件"
+                //   decision="approval.ask" outcome=approved/rejected —— /checkpoint 表里会清晰列出
+                //   duration 0(同步决策,无耗时)
+                _ = _trace.PublishAsync(new DecisionRecorded(
+                    Decision: "approval.ask",
+                    Context: $"{toolName}: {Truncate(displayCommand, 60)}",
+                    Outcome: approved ? "approved" : "rejected",
+                    DurationMs: 0));
             }
-            if (line?.Trim().ToLowerInvariant() == "y")
+            if (approved)
             {
                 _session?.Grant(toolName, displayCommand);
                 return true;
@@ -106,7 +115,11 @@ namespace ClawCode.TUI.Approval
         //   文件工具在自己代码里直接调(不走 MAF 流),传 operation="read"/"write"/"edit"/"glob"/"grep"
         //   path 是 WorkspacePathResolver 解析后的绝对路径
         //   返回 ToolApprovalDecision(Approved=true/false, Reason=null/原因)
-        public async ValueTask<ToolApprovalDecision> RequestOutsideWorkspaceAccessAsync(string operation, string path, CancellationToken cancellationToken = default)
+        public async ValueTask<ToolApprovalDecision> RequestOutsideWorkspaceAccessAsync(
+            string operation,
+            string path,
+            string? diffPreview = null,
+            CancellationToken cancellationToken = default)
         {
 
             // 0) 快速通道:已经 grant 过 → 直接放行,不问
@@ -127,6 +140,14 @@ namespace ClawCode.TUI.Approval
                 _ = _trace.PublishAsync(new AwaitingApproval(operation, path));
             }
             Console.WriteLine($"[审批] 越界访问: {operation} → {path}");
+            // diff 预览(Edit 越界时传):用户决定前看一眼"会改成什么样"
+            //   不抛不 await —— 渲染失败就跳过,不让审批被破坏
+            if (!string.IsNullOrEmpty(diffPreview))
+            {
+                Console.WriteLine();
+                Console.WriteLine(diffPreview);
+                Console.WriteLine();
+            }
             Console.Write("放行?(y/n): ");
             var line = await ReadLineCancellableAsync(cancellationToken).ConfigureAwait(false);
 
@@ -134,16 +155,28 @@ namespace ClawCode.TUI.Approval
             //    才真正兑现"输入流关闭 → 拒绝"的语义(原代码 NRE 崩掉审批)
             var answer = line?.Trim().ToLowerInvariant();
             // 审批后 publish ApprovalResolved
+            var approved = answer == "y";
             if (_trace is not null)
             {
-                _ = _trace.PublishAsync(new ApprovalResolved(operation, answer == "y"));
+                _ = _trace.PublishAsync(new ApprovalResolved(operation, approved));
+                // Phase C:越界访问的决策记录 —— decision="approval.outside-workspace"
+                _ = _trace.PublishAsync(new DecisionRecorded(
+                    Decision: "approval.outside-workspace",
+                    Context: $"{operation} → {path}",
+                    Outcome: approved ? "approved" : "rejected",
+                    DurationMs: 0));
             }
-            if (answer == "y")
+            if (approved)
             {
                 _session?.Grant(operation, path);
                 return new ToolApprovalDecision(true);
             }
             return new ToolApprovalDecision(false, $"user denied {operation} access to '{path}'");
         }
+
+        // 上下文截断 —— 防 DecisionRecorded 的 context 把 trace 表格撑爆
+        //   60 字符够 LLM 看"调了啥"了,长命令/长路径截断即可
+        private static string Truncate(string s, int max) =>
+            string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + "…";
     }
 }

@@ -34,6 +34,18 @@ namespace ClawCode.TUI.Rendering
             }
         }
         /// <summary>
+        /// Phase C:/checkpoint 命令用 —— 从缓冲里抓出所有 DecisionRecorded(顺序:enqueue 顺序)
+        /// ConcurrentQueue.ToArray 是线程安全的快照,不会跟 Append 撞
+        ///   注意:环形缓冲上限 200 条,长会话里老决策可能已经被挤掉了(预期行为,checkpoint 看的是"最近一段")
+        /// </summary>
+        public IReadOnlyList<FrameworkEvent.DecisionRecorded> SnapshotDecisions()
+        {
+            return _evevnt
+                .ToArray()
+                .OfType<FrameworkEvent.DecisionRecorded>()
+                .ToList();
+        }
+        /// <summary>
         /// /trace 或 /trace snapshot 调:把缓冲里的事件一次性渲染成表格
         /// </summary>
         public void RenderSnapshot()
@@ -74,8 +86,8 @@ namespace ClawCode.TUI.Rendering
             return $"[dim]{evt.Timestamp.ToLocalTime():HH:mm:ss.fff}[/] [yellow]{Markup.Escape(kind)}[/] [grey]{Markup.Escape(detail)}[/]";
         }
 
-        // 把我们的 6 种 FrameworkEvent 各映射成 (事件名, 详情串)
-        //   你 Phase 8 publish 的就这 6 种,跟 FrameworkEvent.cs 一一对应
+        // 把我们的 7 种 FrameworkEvent 各映射成 (事件名, 详情串)
+        //   你 Phase 8 publish 的就这 6 种 + Phase C 的 DecisionRecorded,跟 FrameworkEvent.cs 一一对应
         //   Truncate 防超长 text/args 把表格/行撑爆
         private static (string kind, string detail) FormatKindAndDetail(FrameworkEvent evt) => evt switch
         {
@@ -85,6 +97,7 @@ namespace ClawCode.TUI.Rendering
             ToolCompleted t => ("tool.completed", $"{t.ToolName} ok={!t.IsError} {t.ElapsedMs}ms"),
             AwaitingApproval a => ("approval.await", a.ToolName),
             ApprovalResolved r => ("approval.resolved", $"{r.ToolName} approved={r.Approved}"),
+            DecisionRecorded d => ("decision", $"{d.Decision} → {d.Outcome} | {Truncate(d.Context, 50)}{(d.DurationMs > 0 ? $" ({d.DurationMs}ms)" : "")}"),
             _ => (evt.GetType().Name, ""),         // 兜底:未来加新事件不漏
         };
 

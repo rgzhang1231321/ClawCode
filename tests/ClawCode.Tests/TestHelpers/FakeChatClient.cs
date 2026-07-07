@@ -1,5 +1,6 @@
 using Microsoft.Extensions.AI;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,6 +23,16 @@ namespace ClawCode.Tests.TestHelpers
         // 预设流式响应:GetStreamingResponseAsync 逐个 yield 这批 update
         public List<ChatResponseUpdate>? NextStreamingUpdates { get; set; }
 
+        // 多轮响应队列(GetStreamingResponseAsync):每次调用从队首取一个 batch 用完丢弃
+        //   配合 ClawCode.SendAsync 的重试循环 —— "第一次泄漏"→"第二次正常" 这种场景
+        //   同时设置 NextStreamingUpdates 和 Responses 时,Responses 优先(更明确语义)
+        public Queue<List<ChatResponseUpdate>>? Responses { get; set; }
+
+        // 多轮响应队列(GetResponseAsync):每次调用从队首取一个 ChatResponse 用完丢弃
+        //   Phase 18 加入 —— MAF FunctionInvocation 中间件走 GetResponseAsync(不是 streaming),
+        //   所以多轮 FunctionCall 场景需要这个。
+        public Queue<ChatResponse>? NonStreamingResponses { get; set; }
+
         // IChatClient.Metadata:框架元数据,测试不关心,返回个名字就行
         public ChatClientMetadata Metadata => new(typeof(FakeChatClient).FullName!, null, null);
 
@@ -36,6 +47,11 @@ namespace ClawCode.Tests.TestHelpers
         {
             // ToList 物化:messages 是 IEnumerable,可能多次枚举(IChatClient 实现可重放)
             Calls.Add((messages.ToList(), options));
+            // 优先用 NonStreamingResponses 队列(多轮场景);为空时回退到 NextResponse(单次)
+            if (NonStreamingResponses is { Count: > 0 })
+            {
+                return Task.FromResult(NonStreamingResponses.Dequeue());
+            }
             return Task.FromResult(NextResponse ?? new ChatResponse(new ChatMessage(ChatRole.Assistant, "")));
         }
 
@@ -45,9 +61,12 @@ namespace ClawCode.Tests.TestHelpers
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             Calls.Add((messages.ToList(), options));
-            if (NextStreamingUpdates is not null)
+            // 优先用 Responses 队列(多轮场景);为空时回退到 NextStreamingUpdates(单次)
+            var updates = Responses is { Count: > 0 } ? Responses.Dequeue()
+                       : NextStreamingUpdates;
+            if (updates is not null)
             {
-                foreach (var update in NextStreamingUpdates)
+                foreach (var update in updates)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     await Task.Yield();   // 让出调度器,避免 CPU 100% 死循环

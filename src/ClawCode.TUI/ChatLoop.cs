@@ -1,9 +1,11 @@
 ﻿using ClawCode.Agents;
 using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
+using ClawCode.Core.Memory;
 using ClawCode.Core.Models;
 using ClawCode.Core.Observability;
 using ClawCode.TUI.Approval;
+using ClawCode.TUI.Checkpoints;
 using ClawCode.TUI.Configuration;
 using ClawCode.TUI.Persistence;
 using ClawCode.TUI.Rendering;
@@ -29,7 +31,7 @@ namespace ClawCode.TUI
     {
 
         // ---- 构造注入的依赖(运行期不变) ----
-        private readonly IAgentFactory _factory;
+        private readonly AgentFactory _factory;
         private readonly ChatDisplay _display;
         private readonly TracePanel _tracePanel;
         private readonly IFrameworkTrace _trace;
@@ -37,6 +39,17 @@ namespace ClawCode.TUI
         private readonly ToolsConfig _toolsConfig;   // /tools 展示相关(MaxListRows / ShowDescriptionInList)
         private readonly SessionStore _sessionStore; // 会话持久化(/save /sessions /resume)
         private readonly WelcomeInfo _welcome;        // 启动欢迎屏要展示的上下文(Program 装配期填好)
+        // Phase B:长期记忆(可选;null = 关闭记忆功能,行为跟 Phase A 一致)
+        //   LLM 通过 ReadMemory 工具按需加载完整 content(系统提示里只有索引)
+        //   本类用 _memory 做两件事:每 N 条消息打 checkpoint + RunAsync 退出时写 session 摘要
+        private readonly IMemoryStore? _memory;
+        // Phase C:决策日志存储(/checkpoint 命令用)—— null = 关闭 /checkpoint(回显未启用提示)
+        //   TracePanel 已经在 ChatLoop 里(订阅 trace 的事件),Checkpoint 只把缓冲里的 DecisionRecorded
+        //   抓出来 → 序列化成 markdown → 落盘到 ~/.clawcode/checkpoints/
+        private readonly DecisionLogStore? _checkpointStore;
+        // Phase 20:会话压缩模式(从 Program.cs 透传到 AgentFactory.Create)
+        //   ClawCode 构造存一份,CompactAsync 用它给用户报告 strategy 名
+        private readonly SummarizationMode _summarization;
 
         // ---- 运行期状态(InitializeAgent / DisposeAsync 管理) ----
         private IClawAgent? _agent;                 // 延迟创建,InitializeAgent 里赋值
@@ -48,8 +61,19 @@ namespace ClawCode.TUI
         private string _currentSessionId = "";
         // 当前会话名(/save <name> 设置,/resume 恢复原名),auto-save 时写入信封
         private string _currentSessionName = "";
+        // Phase B:本 session 用户消息计数(不含 /命令)—— 退出时写 session 摘要用 + 触发 checkpoint
+        private int _messageCount;
+        // 本 session 首条用户消息原样留底(写 session 摘要要用)
+        private string _firstUserMessage = "";
+        // 强退防护(B):上次写 checkpoint 时的消息计数,_messageCount - _lastCheckpointAt >= CheckpointInterval 就再写一条
+        private int _lastCheckpointAt;
 
-        public ChatLoop(IAgentFactory factory, ChatDisplay display, TracePanel tracePanel, IFrameworkTrace trace, AgentConfig config, ToolsConfig toolsConfig, SessionStore sessionStore, WelcomeInfo welcome)
+        // 强退防护(B):每隔多少条用户消息写一次 memory checkpoint
+        //   10 条 ≈ 一个中等会话段;丢了 checkpoint 也就丢最近 10 条的摘要,MAF session 仍可 /resume
+        //   后续如果嫌频繁/不频繁,可挪到 ToolsConfig 暴露给用户调
+        private const int CheckpointInterval = 10;
+
+        public ChatLoop(AgentFactory factory, ChatDisplay display, TracePanel tracePanel, IFrameworkTrace trace, AgentConfig config, ToolsConfig toolsConfig, SessionStore sessionStore, WelcomeInfo welcome, IMemoryStore? memory = null, DecisionLogStore? checkpointStore = null, SummarizationMode summarization = SummarizationMode.Truncate)
         {
             _factory = factory;
             _display = display;
@@ -59,6 +83,9 @@ namespace ClawCode.TUI
             _toolsConfig = toolsConfig;
             _sessionStore = sessionStore;
             _welcome = welcome;
+            _memory = memory;
+            _checkpointStore = checkpointStore;
+            _summarization = summarization;
         }
         public async Task RunAsync(CancellationToken ct = default)
         {
@@ -98,6 +125,7 @@ namespace ClawCode.TUI
                 {
                     // Ctrl+C 触发的取消 —— 静默退出 while,不让"未处理取消"冒泡
                     break;
+
                 }
                 catch (Exception ex)
                 {
@@ -109,6 +137,8 @@ namespace ClawCode.TUI
             }
             // 退出前最后一把保存:跟 /exit 走同一条路径
             await TryAutoSaveAsync(CancellationToken.None).ConfigureAwait(false);
+            // Phase B:写 session 摘要到长期记忆(失败不抛—— memory 不该挡住退出)
+            await TryWriteSessionSummaryAsync(CancellationToken.None).ConfigureAwait(false);
             // 正常退出路径打印告别;Ctrl+C 那条路径也会走这里(break 后到这)
             _display.RenderGoodbye();
         }
@@ -116,6 +146,17 @@ namespace ClawCode.TUI
         private async Task HandleMessageAsync(string input, CancellationToken ct)
         {
             if (_agent is null) throw new InvalidOperationException("Agent 未初始化");
+            // 留底首条用户消息原样(写 session 摘要要用)
+            if (_messageCount == 0) _firstUserMessage = input;
+            _messageCount++;
+            // 强退防护(B):每 CheckpointInterval 条消息打一次 checkpoint
+            //   不 await 在 _agent.SendAsync 之前,避免 checkpoint 失败影响主流程
+            //   checkpoint 内部已 swallow,这里也不需 try/catch
+            if (_memory is not null && _messageCount - _lastCheckpointAt >= CheckpointInterval)
+            {
+                await TryWriteSessionSummaryAsync(ct).ConfigureAwait(false);
+                _lastCheckpointAt = _messageCount;
+            }
             await _display.RenderStreamingAsync(_agent.SendAsync(input, ct)).ConfigureAwait(false);
         }
 
@@ -178,10 +219,17 @@ namespace ClawCode.TUI
                     // 释放当前 agent + 重建,新会话从干净上下文开始
                     // 跟 /reset 的区别:reset 只清 LLM 会话(session 复用模式),new 是整个 agent 重建
                     //   ClawAgent 走 new,我们 /reset 跟 /new 等价都能用,这里实现 new 即可
+                    // 强退防护(A):/new 时先把上一轮 session 摘要写进 memory
+                    //   —— 用户主动 /new 是高频场景,覆盖"忘了 /exit 直接 kill"的情况
+                    //   早于 RestartAgent + 字段重置,这样 _currentSessionId 还是旧 session 的 id
+                    await TryWriteSessionSummaryAsync(ct).ConfigureAwait(false);
                     await RestartAgentAsync(ct).ConfigureAwait(false);
                     // 新会话 = 新文件 id + 清空名字,auto-save 不再覆盖上一个会话
                     _currentSessionId = SessionId.New().Value;
                     _currentSessionName = "";
+                    _messageCount = 0;
+                    _firstUserMessage = "";
+                    _lastCheckpointAt = 0;   // 跟 _messageCount 一起重置,新 session 从 0 开始计 checkpoint 间隔
                     _display.RenderSystemInfo("[grey][[已开新会话]][/]");   // 系统提示灰色,跟 trace 行风格统一
                     break;
                 case "/exit":
@@ -223,6 +271,41 @@ namespace ClawCode.TUI
                         break;
                     }
                     await ResumeSessionAsync(cmdArg, ct).ConfigureAwait(false);
+                    // 计数也重置:恢复的 session 算"新一轮 memory 跟踪",从 0 开始计 checkpoint
+                    _messageCount = 0;
+                    _firstUserMessage = "";
+                    _lastCheckpointAt = 0;
+                    break;
+
+                case "/memory":
+                    // Phase B:长期记忆的 user-facing 入口
+                    //   /memory list [query]            — 列出 sessions 分类下的最近条目
+                    //   /memory save <topic> <content>  — 手动写一条(user-prefs / project-notes 常用)
+                    //   /memory cleanup <days>          — 删 N 天前的(0 = 全删)
+                    if (_memory is null)
+                    {
+                        lock (ConsoleGate.Sync)
+                            AnsiConsole.MarkupLine("[grey][[长期记忆未启用]][/]");
+                        break;
+                    }
+                    await HandleMemoryCommandAsync(cmdArg, ct).ConfigureAwait(false);
+                    break;
+
+                case "/checkpoint":
+                    // Phase C:决策快照 —— 把 trace 缓冲里的 DecisionRecorded 写盘 + 屏幕预览
+                    //   没注册 DecisionLogStore → 提示未启用(不抛)
+                    //   缓冲里没决策 → 提示"暂无决策记录"(空 markdown 文件不写,省 IO)
+                    await HandleCheckpointAsync(ct).ConfigureAwait(false);
+                    break;
+
+                case "/compact":
+                    // Phase 20:手动压缩当前会话历史
+                    //   调 ClawCode.CompactAsync(拿当前 in-memory history → 跑 reducer → 写回)
+                    //   返 CompactResult(before/after/strategy)
+                    //   - 策略 off → "压缩已禁用"
+                    //   - 策略 truncate/llm + 无 session → "当前会话为空"
+                    //   - 正常 → "已压缩 N → M 条消息(用 {策略} 策略)"
+                    await HandleCompactAsync(ct).ConfigureAwait(false);
                     break;
 
                 case "/help":
@@ -237,7 +320,10 @@ namespace ClawCode.TUI
                         "  /save     手动保存当前会话(/save <名字>)\n" +
                         "  /sessions 列出所有已保存的会话\n" +
                         "  /resume   恢复一个会话(/resume <id 或名字>)\n" +
+                        "  /memory   长期记忆:list / save / cleanup\n" +
                         "  /trace    on/off/snapshot 控制 trace 输出\n" +
+                        "  /checkpoint  把当前 session 的决策记录快照到 ~/.clawcode/checkpoints/\n" +
+                        "  /compact    手动压缩当前会话历史(用 appsettings.Summarization 配置的策略)\n" +
                         "  /reason   查看上一轮模型的思考内容\n" +
                         "  /exit     退出(同 /quit)\n" +
                         "  /help     显示此帮助[/]");
@@ -400,8 +486,12 @@ namespace ClawCode.TUI
             // 关键:把当前 id/name 切到加载的会话上,后续 auto-save 覆盖同文件(不创建新文件)
             _currentSessionId = hit.Id;
             _currentSessionName = hit.Name;
+            // 安全提示:从磁盘恢复的 session 是"不可信输入"——
+            //   可能来源:旧版本 ClawCode / 不同 model / 手工编辑 / 跨 agent 共享
+            //   MAF 反序列化时不校验 tool 名称 / 消息角色跟当前 agent 工具集是否一致
+            //   提醒用户一句:别假设历史里的工具调用结果在当前 agent 里能复现
             lock (ConsoleGate.Sync)
-                AnsiConsole.MarkupLine("[grey][[已恢复: {0} (id={1}, 约 {2} 条消息)]][/]",
+                AnsiConsole.MarkupLine("[grey][[已恢复: {0} (id={1}, 约 {2} 条消息) — 历史可能跟当前 agent/model 不完全一致,见到的工具调用结果未必能复现)]][/]",
                     Markup.Escape(string.IsNullOrEmpty(hit.Name) ? "(未命名)" : hit.Name),
                     Markup.Escape(hit.Id),
                     CountMessages(file.SessionJson));
@@ -443,10 +533,301 @@ namespace ClawCode.TUI
             }
         }
 
+        // ============== Phase B:长期记忆 ==============
+
+// RunAsync 退出 / /new 切换 / 周期 checkpoint 都会调本函数写一条 session 摘要
+        //   - 用 _currentSessionId 当 topic(每 session 一个文件,多次写会合并到同一文件,形成时间线)
+        //   - 摘要内容:workspace / 首条用户消息原样 / 消息数 / 写入时间
+        //   - 不调 LLM 做真正的摘要(那是 Phase C 的活),这里只记 metadata
+        //   - 失败不抛 → 主流程不该被 memory 卡住
+        private async Task TryWriteSessionSummaryAsync(CancellationToken ct)
+        {
+            if (_memory is null || _messageCount == 0) return;
+            try
+            {
+                var topic = string.IsNullOrEmpty(_currentSessionId) ? SessionId.New().Value : _currentSessionId;
+                var project = string.IsNullOrEmpty(_config.Workspace.ProjectName)
+                    ? "(unknown)"
+                    : _config.Workspace.ProjectName;
+                var summary = string.Concat(
+                    "项目: ", project, "\n",
+                    "首条请求: ", Truncate(_firstUserMessage, 200), "\n",
+                    "消息数: ", _messageCount.ToString(), "\n",
+                    "写入时间(UTC): ", DateTime.UtcNow.ToString("O"));
+                await _memory.WriteAsync(
+                    category: "sessions",
+                    topic: topic,
+                    content: summary,
+                    tags: new[] { project },
+                    ct: ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // swallow:memory 写失败不影响主流程
+            }
+        }
+
+        // /memory list [query] | /memory save <topic> <content> | /memory cleanup <days>
+        //   list 默认查 sessions category(自动摘要落的地方),给用户一个"上次聊了啥"的入口
+        //   save 写到 user-prefs(用户偏好/长期笔记的语义位置),手动存"我记得这个"
+        //   cleanup 跨所有 category 删旧文件(mtime 兜底,不读 frontmatter)
+        private async Task HandleMemoryCommandAsync(string cmdArg, CancellationToken ct)
+        {
+            var parts = SplitMemoryArgs(cmdArg);
+            if (parts.Count == 0)
+            {
+                lock (ConsoleGate.Sync)
+                    AnsiConsole.MarkupLine(
+                        "[grey]用法:\n" +
+                        "  /memory list [query]            — 列出最近会话记忆\n" +
+                        "  /memory save <topic> <content>  — 手动写一条用户偏好\n" +
+                        "  /memory cleanup <days>          — 删 N 天前的(0 = 全删)[/]");
+                return;
+            }
+            switch (parts[0].ToLowerInvariant())
+            {
+                case "list":
+                    await ListMemoryAsync(parts.Count > 1 ? parts[1] : "", ct).ConfigureAwait(false);
+                    break;
+                case "save":
+                    if (parts.Count < 3)
+                    {
+                        lock (ConsoleGate.Sync)
+                            AnsiConsole.MarkupLine("[grey]用法: /memory save <topic> <content>[/]");
+                        break;
+                    }
+                    await SaveMemoryAsync(parts[1], parts[2], ct).ConfigureAwait(false);
+                    break;
+                case "cleanup":
+                    if (parts.Count < 2 || !int.TryParse(parts[1], out var days))
+                    {
+                        lock (ConsoleGate.Sync)
+                            AnsiConsole.MarkupLine("[grey]用法: /memory cleanup <days>(0 = 全删)[/]");
+                        break;
+                    }
+                    await CleanupMemoryAsync(days, ct).ConfigureAwait(false);
+                    break;
+                default:
+                    lock (ConsoleGate.Sync)
+                        AnsiConsole.MarkupLine("[grey]未知子命令 \"{0}\"(list / save / cleanup)[/]", Markup.Escape(parts[0]));
+                    break;
+            }
+        }
+
+        private async Task ListMemoryAsync(string query, CancellationToken ct)
+        {
+            // _memory is null 已在 HandleMemoryCommandAsync 入口检查
+            var hits = await _memory!.QueryAsync("sessions", query, maxResults: 10, ct).ConfigureAwait(false);
+            if (hits.Count == 0)
+            {
+                lock (ConsoleGate.Sync)
+                    AnsiConsole.MarkupLine("[grey]暂无会话记忆(每轮聊天退出时会自动写一条摘要)[/]");
+                return;
+            }
+            var table = new Table()
+                .Border(TableBorder.Rounded)
+                .BorderColor(Color.Grey)
+                .AddColumn(new TableColumn("[grey]Topic[/]").Width(24))
+                .AddColumn(new TableColumn("[grey]更新时间(UTC)[/]").Width(22))
+                .AddColumn(new TableColumn("[grey]摘要[/]"));
+            foreach (var h in hits)
+            {
+                table.AddRow(
+                    Markup.Escape(h.Topic),
+                    Markup.Escape(h.CreatedAt.ToString("yyyy-MM-dd HH:mm:ss")),
+                    Markup.Escape(Truncate(h.Content, 120)));
+            }
+            lock (ConsoleGate.Sync)
+                AnsiConsole.Write(table);
+        }
+
+        private async Task SaveMemoryAsync(string topic, string content, CancellationToken ct)
+        {
+            await _memory!.WriteAsync(
+                category: "user-prefs",
+                topic: topic,
+                content: content,
+                ct: ct).ConfigureAwait(false);
+            lock (ConsoleGate.Sync)
+                AnsiConsole.MarkupLine("[grey][[已保存到 user-prefs/{0}]][/]", Markup.Escape(topic));
+        }
+
+        private async Task CleanupMemoryAsync(int days, CancellationToken ct)
+        {
+            await _memory!.CleanupAsync(days, ct).ConfigureAwait(false);
+            lock (ConsoleGate.Sync)
+                AnsiConsole.MarkupLine("[grey][[已清理 {0} 天前的记忆文件]][/]", days);
+        }
+
+        // /memory 命令参数切分:list / cleanup 单参;save 双参(topic 不含空格,content 是剩下全部)
+        //   例:"save my-topic hello world" → ["save", "my-topic", "hello world"]
+        //   例:"list foo bar"               → ["list", "foo bar"](query 含空格合并)
+        private static List<string> SplitMemoryArgs(string cmdArg)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(cmdArg)) return result;
+            var trimmed = cmdArg.Trim();
+            var sp1 = trimmed.IndexOf(' ');
+            if (sp1 < 0)
+            {
+                result.Add(trimmed);
+                return result;
+            }
+            result.Add(trimmed[..sp1]);
+            var rest = trimmed[(sp1 + 1)..].TrimStart();
+            if (string.IsNullOrEmpty(rest)) return result;
+            // save 子命令:第二个空格之后整体当 content(保留中间空格)
+            if (result[0].Equals("save", StringComparison.OrdinalIgnoreCase))
+            {
+                var sp2 = rest.IndexOf(' ');
+                if (sp2 < 0)
+                {
+                    result.Add(rest);   // 只有 topic 没 content
+                    return result;
+                }
+                result.Add(rest[..sp2]);
+                result.Add(rest[(sp2 + 1)..]);
+            }
+            else
+            {
+                // list / cleanup 等:整体当一参(query / days 等)
+                result.Add(rest);
+            }
+            return result;
+        }
+
+        private static string Truncate(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.Length <= max) return s;
+            return s[..max] + "...";
+        }
+
+        // ============== Phase 20:/compact ==============
+
+        // /compact 命令实现 —— 手动触发会话历史压缩
+        //   调 ClawCode.CompactAsync,拿 (before, after, strategy) 渲染一行结果
+        //   - strategy="off" → "压缩已禁用(summarization=off)"
+        //   - strategy="no session" / "no in-memory history" → 当前没有可压缩的历史
+        //   - strategy="error" → 压缩失败(LLM 抽风等)
+        //   - 其他 → "已压缩 N → M 条消息(用 {strategy} 策略)"
+        private async Task HandleCompactAsync(CancellationToken ct)
+        {
+            if (_agent is null)
+            {
+                lock (ConsoleGate.Sync)
+                    AnsiConsole.MarkupLine("[grey][[agent 未初始化,无法压缩]][/]");
+                return;
+            }
+            CompactResult result;
+            try
+            {
+                result = await _agent.CompactAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // 任何意外 → 打错误,不要崩
+                lock (ConsoleGate.Sync)
+                    AnsiConsole.MarkupLine("[grey][[压缩失败: {0}]][/]", Markup.Escape(ex.Message));
+                return;
+            }
+
+            string msg = result.Strategy switch
+            {
+                "off" => "[[压缩已禁用(summarization=off)—— 编辑 appsettings.json 改 summarization 字段启用]]",
+                "no session" => "[[当前会话为空(还没聊过),无可压缩内容]]",
+                "no in-memory history" => "[[当前 session 没挂 InMemoryChatHistoryProvider(异常状态)]]",
+                "error" => $"[[压缩失败: 已保留 {result.Before} 条消息原样]]",
+                _ => $"[[已压缩: {result.Before} → {result.After} 条消息(用 {result.Strategy} 策略)]]",
+            };
+            lock (ConsoleGate.Sync)
+                AnsiConsole.MarkupLine("[grey]{0}[/]", Markup.Escape(msg));
+        }
+
+        // ============== Phase C:决策追踪 /checkpoint ==============
+
+        // /checkpoint 命令实现 —— 把 TracePanel 缓冲里的 DecisionRecorded 抓出来:
+        //   1. 屏幕上预览最近 N 条(给用户即时反馈)
+        //   2. 落盘到 ~/.clawcode/checkpoints/{sessionId}-{ts}.md(给人/工具事后看)
+        // 没注册 _checkpointStore → 提示未启用(不抛)
+        // 缓冲空 → 提示"暂无决策记录"(不写空文件,省 IO)
+        private async Task HandleCheckpointAsync(CancellationToken ct)
+        {
+            if (_checkpointStore is null)
+            {
+                lock (ConsoleGate.Sync)
+                    AnsiConsole.MarkupLine("[grey][[决策追踪未启用(DecisionLogStore 未注入)]][/]");
+                return;
+            }
+
+            // TracePanel.SnapshotDecisions() 返回当前缓冲里所有 DecisionRecorded(顺序:enqueue 顺序)
+            //   环形缓冲上限 200 条,长会话里老决策可能已被挤掉(预期行为)
+            var decisions = _tracePanel.SnapshotDecisions();
+            if (decisions.Count == 0)
+            {
+                lock (ConsoleGate.Sync)
+                    AnsiConsole.MarkupLine("[grey]暂无决策记录(调几个工具后再 /checkpoint 看快照)[/]");
+                return;
+            }
+
+            // 屏幕预览:表格列最近 20 条(够人眼扫,再多用 /trace snapshot)
+            RenderDecisionPreview(decisions, maxRows: 20);
+
+            // 落盘 —— 用 _currentSessionId 当文件名前缀(同一 session 多次 checkpoint 不互相覆盖)
+            //   WriteAsync 内部已 swallow,返回值是文件路径或错误信息
+            var path = _checkpointStore.Write(_currentSessionId, decisions, ct);
+            await Task.CompletedTask.ConfigureAwait(false);   // 保 async 签名(将来可能加异步落盘)
+            lock (ConsoleGate.Sync)
+                AnsiConsole.MarkupLine("[grey][[已写入: {0}]][/]", Markup.Escape(path));
+        }
+
+        // 决策预览表 —— 跟 /trace snapshot 风格一致(灰底圆角),但只列 DecisionRecorded
+        private void RenderDecisionPreview(IReadOnlyList<FrameworkEvent.DecisionRecorded> decisions, int maxRows)
+        {
+            lock (ConsoleGate.Sync)
+            {
+                var table = new Table()
+                    .Border(TableBorder.Rounded)
+                    .BorderColor(Color.Grey)
+                    .AddColumn(new TableColumn("[grey]#[/]").Width(4))
+                    .AddColumn(new TableColumn("[grey]时间[/]").Width(12))
+                    .AddColumn(new TableColumn("[grey]决策[/]").Width(22))
+                    .AddColumn(new TableColumn("[grey]结果[/]").Width(10))
+                    .AddColumn(new TableColumn("[grey]耗时[/]").Width(8))
+                    .AddColumn(new TableColumn("[grey]上下文[/]"));
+
+                var shown = Math.Min(maxRows, decisions.Count);
+                // 跳过最老的(decisions.Count - shown)条,展示最近 maxRows 条
+                //   长会话里 200 条全列会把屏幕刷爆,20 条够看
+                var skip = decisions.Count - shown;
+                for (var i = 0; i < shown; i++)
+                {
+                    var d = decisions[skip + i];
+                    table.AddRow(
+                        (skip + i + 1).ToString(),
+                        d.Timestamp.ToLocalTime().ToString("HH:mm:ss.fff"),
+                        Markup.Escape(d.Decision),
+                        Markup.Escape(d.Outcome),
+                        d.DurationMs > 0 ? $"{d.DurationMs}ms" : "-",
+                        Markup.Escape(Truncate(d.Context, 80)));
+                }
+                AnsiConsole.Write(table);
+                if (decisions.Count > maxRows)
+                {
+                    AnsiConsole.MarkupLine("[grey](共 {0} 条,只显示最近 {1} 条;完整列表见快照文件)[/]",
+                        decisions.Count, maxRows);
+                }
+            }
+        }
+
         private void InitializeAgent()
         {
             // 第一次创建 agent;后续 /new 命令重建时也走这里
-            _agent = _factory.Create(_config);
+            // Phase 15:_memory 透传给 AgentFactory.Create 重载,工厂内部负责取 memory 索引 + 拼到 system prompt
+            //   _memory=null 时新重载走"无 memory"分支,行为与 Phase 14 一致
+            // Phase 20:多了一个 summarization 参数,从 Program.cs 透传到 AgentFactory
+            //   AgentFactory.Create(config, memory, summarization) 重载
+            _agent = _factory.Create(_config, _memory, _summarization);
             StartTracePump();
         }
 

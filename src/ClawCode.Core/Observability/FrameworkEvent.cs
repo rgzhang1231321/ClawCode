@@ -31,5 +31,19 @@ namespace ClawCode.Core.Observability
         /// <summary>审批结果。</summary>
         public sealed record ApprovalResolved(string ToolName, bool Approved)
             : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// 决策记录 —— Phase C 引入。代表 ClawCode 在某个关键节点"做了一个决定"。
+        /// 跟 ToolInvoking/ToolCompleted 的区别:ToolInvoking 是"模型决定调工具"(LLM 层决策),
+        ///   DecisionRecorded 是"框架内部决策"(policy 评估 / 审批放行 / 工具执行结果 等);
+        ///   粒度比工具事件更细 —— 一次工具调用可能产生多条 DecisionRecorded
+        ///   (policy.evaluate → approval.ask → tool.execute)
+        /// </summary>
+        /// <param name="Decision">决策点标识,点分路径,例 "policy.evaluate" / "approval.outside-workspace" / "tool.execute" / "tool.completed"</param>
+        /// <param name="Context">上下文(工具名 + 关键参数或命令,便于 trace/snapshot 重放时理解当时为什么这么决定)</param>
+        /// <param name="Outcome">结果(allowed / denied / blocked / approved / rejected / success / error ... 自由字符串,展示层只负责打印)</param>
+        /// <param name="DurationMs">耗时,毫秒 —— 0 表示不计(同步决策 / 事件性记录)</param>
+        public sealed record DecisionRecorded(string Decision, string Context, string Outcome, int DurationMs)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
     }
 }

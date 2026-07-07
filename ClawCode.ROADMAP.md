@@ -26,24 +26,28 @@ ClawAgent 项目路径 D:\code\ClawAgent
 | 11    | ✅   | MCP 集成(stdio transport,aliyun-oss server 验证通过)|
 | 12    | ⬇️   | Gateway 占位 —— 已放弃(CLI 工具,不需要 Gateway)      |
 | 13    | ✅   | TUI 路径测试(57 tests / 0 fail)                     |
+| 14    | ✅   | 产品缺陷修复轮次(12 项 + FormatException,71 tests)  |
+| 15    | ✅   | AgentFactory 重构 + SkillCatalog 接线 + 调试代码清理(354 tests) |
+| 16    | ✅   | IgnoreFilter 扩展到 4 工具(Write/Edit/Bash/PowerShell) + BashTool git-bash PATH 注入(362 tests) |
 
 ---
 
 ## 当前阻塞(无)
 
-Phase 11-13 全部收尾。ClawCode 作为 C 端 CLI 开发工具的核心路径已通:
+Phase 11-15 全部收尾。ClawCode 作为 C 端 CLI 开发工具的核心路径已通:
 
 - **Phase 11** MCP 集成 + 加固(字段锁定 / 工具名冲突检测 / 启动超时)
 - **Phase 12** 砍掉 —— 工具定位是 C 端 CLI,不需要 HTTP Gateway,`ClawCode.Gateway` 项目从解决方案保留为 Library 占位,真要做时再启
 - **Phase 13** 单元测试网建立(57 tests 覆盖 Core 模型 / 安全契约 / AgentFactory 工具传递)
+- **Phase 14** 产品就绪度 audit(12 项真实缺陷 + 1 项 FormatException 诊断,71 tests 全过)
+- **Phase 15** AgentFactory 加 `IMemoryStore?` 重载 + `AgentConfig.SkillCatalog` 接线 + 顺手清掉 2 个老 bug(`SystemPromptBuilder` 的 `if (hasProject)` 被误注释 + `ChatLoop` 调试写 `D:\tmp\claw-crash.log`),测试 57 → 354
 
 后续可能的方向(未排期,等需求驱动):
 - 更多 MCP server 验证(filesystem / everything / github 等)
 - TUI 路径的端到端集成测试(需要 FakeChatClient + 流式 chunk 序列断言)
 - 真做 Gateway 时从 Phase 12 占位启(如果有的话)
-- WriteFileTool 的 `CancellationToken.None` bug(Phase 6+ 遗留 TODO)
-- Glob/Grep 扫 `bin/obj` 的问题(Phase 6+ 遗留 TODO)
-- git-bash PATH 覆盖问题(Phase 6+ 遗留 TODO)
+- ✅ Glob/Grep 扫 `bin/obj` 的问题（Phase 16 已修）
+- ✅ git-bash PATH 覆盖问题（Phase 16 已修）
 
 ---
 
@@ -247,7 +251,7 @@ dotnet run --project src\ClawCode.TUI
 - 写新文件 + 父目录自动创建 → 都通过
 
 **待处理**(TODO,不阻塞 Phase 5 收口):
-- ⚠️ **Glob/Grep 扫到 bin/obj 下的 .dll** —— 当前 `workspaceRoot = D:\code\ClawCode\src\ClawCode.TUI`,根下没 `.gitignore` 罩,Grep 二进制文件被 try/catch 静默吞掉,Glob 把 .dll 列出来污染结果
+- ✅ **Glob/Grep 扫到 bin/obj 下的 .dll**（Phase 16 已修）—— 已接入 IgnoreFilter，bin/obj/.git 等目录自动过滤，不再污染结果
   - **临时方案**:改 workspaceRoot 到 `D:\code\ClawCode`(仓库根),前提是仓库根有 `.gitignore` 罩住 `bin/obj`
   - **根本方案**:自实现 `.gitignore` 解析,在 `WorkspacePathResolver` 加 `IsInIgnoredDirectory` 检查(等于自带迷你 ripgrep,工作量大,Phase 6+ 再考虑)
   - **参考**:Claude Code 的内部 Grep/Glob 是直接外包给 ripgrep,靠 `.gitignore` 一劳永逸
@@ -289,8 +293,8 @@ dotnet run --project src\ClawCode.TUI
 - `> 跑一下 dotnet --version` → LLM 先试 Bash(exit 127,`dotnet: command not found`)→ 自主换 PowerShell → 看到 `10.0.300`(exit 0)
 
 **待处理**(TODO,不阻塞 Phase 6 收口):
-- ⚠️ **git-bash PATH 覆盖问题** —— git-bash 启动时 `/etc/profile` 直接赋值 PATH(不是 prepend),覆盖父进程传入的 PATH,导致 `dotnet` 等父能解析的命令在 bash 里找不到。当前靠 LLM 自主 fallback 到 PowerShell 兜底;如果未来 Phase 13 测试发现 fallback 浪费太多 LLM 往返,再在 `BashTool` 内用 `export PATH=...; <cmd>` 强制注入
-- ⚠️ **Glob/Grep 扫到 bin/obj 下的 .dll** —— (从 Phase 5 继承的 TODO)当前 workspaceRoot 没 `.gitignore` 罩,Grep 二进制文件被 try/catch 静默吞,Glob 把 .dll 列出来污染结果。临时方案:改 workspaceRoot 到仓库根;根本方案:自实现 `.gitignore` 解析(Phase 6+ 再考虑)
+- ✅ **git-bash PATH 覆盖问题**（Phase 16 已修）—— BashTool 已在命令前注入父进程 PATH，`dotnet` 等命令无需再依赖 LLM fallback
+- ✅ **Glob/Grep 扫到 bin/obj 下的 .dll**（Phase 16 已修）—— IgnoreFilter 已接入，bin/obj/.git 等目录自动过滤
 
 ### Phase 7 — 工作区访问控制 + approval 接入(✅)
 
@@ -320,7 +324,7 @@ dotnet run --project src\ClawCode.TUI
 - 重启 TUI:同路径再问(grant 进程内,重启就丢)
 
 **发现的小 bug**(留待处理):
-- ⚠️ [WriteFileTool.cs:52](src\ClawCode.Agents\Tools\WriteFileTool.cs#L52) 用了 `CancellationToken.None` 而不是方法的 `cancellationToken` —— 用户按 Ctrl+C 时 WriteFileTool 调 approval 无法响应。其他 6 个调用点都传 `cancellationToken`,只有 Write 写错。功能影响有限(Ctrl+C 在审批 prompt 时需多按一次),但生产级应该修。Phase 13 测试时统一扫一遍
+- ✅ [WriteFileTool.cs:52]（Phase 16 已修）—— `CancellationToken.None` 已改为传入的 `cancellationToken`，Ctrl+C 可正常响应审批调用
 
 ### Phase 8 — 可观测性:trace 真正接通(✅)
 
@@ -471,6 +475,37 @@ Phase 13 收尾后做了一轮产品就绪度 audit(Explore agent 全代码扫�
 - `dotnet test` → 71 tests / 0 fail / 0 skip / ~300ms
 - 手动验:越界文件读 + 审批 y/n 流程通;Ctrl+C 退出不再卡;LLM 输出含 JSON `{` 不再崩;trace 实时追加不再错乱 escape 码
 
+### Phase 15 — AgentFactory 加 IMemoryStore 重载 + 顺手清老 bug(✅)
+
+Phase 14 收尾后补 Memory → system prompt 注入链:`AgentConfig.SkillCatalog` 字段上线,`AgentFactory.Create(AgentConfig, IMemoryStore?)` 新重载在构造时同步 `ListIndexAsync` 拼 `MemoryIndex` 段,TUI 端 `Program.cs` 不再单独调 `SystemPromptBuilder.Build` 拼。顺手清两个老 bug(`SystemPromptBuilder` 的 `if (hasProject)` 之前被误注释、`ChatLoop` 调试写 `D:\tmp\claw-crash.log`),补 5 个测试。
+
+**实际改动**:
+- ✅ `src\ClawCode.Core\Models\AgentConfig.cs` — 新增 `SkillCatalog` 属性
+- ✅ `src\ClawCode.Agents\AgentFactory.cs` — 新增 `Create(AgentConfig, IMemoryStore?)` 重载;构造时同步 `await memoryStore.ListIndexAsync(ct)` → 拼 `MemoryIndex` 段
+- ✅ `src\ClawCode.TUI\Program.cs` — 移除 `SystemPromptBuilder.Build` 调用 + `MemoryIndexLine` 构造,挪进 `AgentFactory` 新重载
+- ✅ `src\ClawCode.TUI\ChatLoop.cs` — `factory` 字段类型从 `IAgentFactory` 改为具体 `AgentFactory`(只有具体类型能调新重载)
+- ✅ `src\ClawCode.Agents\PromptEngineering\SystemPromptBuilder.cs:119` — 修 bug:`if (hasProject)` 之前被 `//` 注释掉导致项目段走默认分支,去掉 `//` 恢复
+- ✅ `src\ClawCode.TUI\ChatLoop.cs:128` — 移除调试代码(硬编码 `File.AppendAllText(@"D:\tmp\claw-crash.log", ...)`)
+
+**新增**:
+- ✅ `tests\ClawCode.Tests\TestHelpers\FakeMemoryStore.cs` — `IMemoryStore` 纯内存 test double
+- ✅ `tests\ClawCode.Tests\Agents\AgentFactoryTests.cs` 新增 5 个测试(覆盖 `SkillCatalog` / `IMemoryStore?` 空与非空 / `MemoryIndex` 段拼接 / 工具透传)
+
+**关键学习点**:
+- **接口降级到具体类是有意权衡** —— `IAgentFactory` 暂不动(避免破坏现有 mock),新重载只挂在 `AgentFactory` 类上,ChatLoop 因此把字段类型从接口改成具体类;出现第二个 factory 实现时再重新引入多态(在 `IAgentFactory` 加抽象或拆 `IMemoryStoreFactory` 子接口)
+- **同步 `ListIndexAsync` 的取舍** —— 50 条索引 ms 级,构造时同步 `await` 可接受(简单、prompt 一定含索引);如未来记忆规模增长,考虑延后到首次 `SendAsync` 拼,避免冷启动卡顿
+- **修老 bug 顺手做** —— `SystemPromptBuilder` 的 `if (hasProject)` 误注释让项目段恒走默认分支(用户感知不到项目路径),`ChatLoop` 调试写日志走生产代码,发现就收不留
+- **`MaximumIterationsPerRequest` 等其他 `AgentConfig` 字段的 WIP 调整不算 Phase 15** —— 本 Phase 只锚定 memory/skill 注入 + 两个老 bug,避免 scope 蔓延
+
+**端到端验证**(✅):
+- `dotnet build ClawCode.slnx` → 0 error / 0 warning
+- `dotnet test tests\ClawCode.Tests\ClawCode.Tests.csproj` → **354 pass / 0 fail / 0 skip**
+
+**遗留 / TODO**:
+- ⚠️ `ChatLoop` 字段类型从 `IAgentFactory` 降级到具体 `AgentFactory` —— 当前只此一处,有意权衡;出现第二个 factory 实现时需重新引入多态
+- ⚠️ `memoryStore` 同步等 `ListIndexAsync` —— 50 条索引 ms 级,接受;规模增长考虑延后到首次 `SendAsync`
+- (Phase 5+ 遗留 TODO 继续挂账:WriteFileTool 的 `CancellationToken.None` bug、Glob/Grep 扫 `bin/obj`、git-bash PATH 覆盖 —— 本 Phase 未触及)
+
 ---
 
 ## 沟通约定
@@ -484,6 +519,39 @@ Phase 13 收尾后做了一轮产品就绪度 audit(Explore agent 全代码扫�
 
 ## 下一步
 
-**Phase 0-14 全部收尾**。ClawCode 核心路径通 + 12 项产品缺陷全部修复 + 1 项 FormatException 诊断案例。CLI REPL + 文件/Shell 工具 + MCP 集成 + 审批 + trace + 单元测试网(71 tests) + 平台感知路径比较 + 线程安全 console 输出。
+**Phase 0-22 全部收尾**。CLI REPL + 文件/Shell 工具 + MCP + 审批 + trace + Memory 下沉 + IgnoreFilter 全覆盖 + IOutputTruncator 抽象 + Subagent/Task 工具 + smart-explore AST + /compact LLM 摘要 + 6 条 e2e 集成测试 = 441 tests 全绿。Gateway 已放弃,不再排期。
 
-后续未排期,等需求驱动。
+## Phase 15 — Memory 下沉 Agent 层（✅）
+
+AgentFactory.Create 新增 IMemoryStore? 参数；System prompt 由 AgentFactory 通过 SystemPromptBuilder 拼入 MemoryIndex 段；Program.cs 只做装配传参，不再直接调 SystemPromptBuilder。
+- 430 tests / 0 fail
+
+## Phase 16 — TODO 收口 + IgnoreFilter 全覆盖（✅）
+
+所有 Phase 5-6 遗留 TODO 收尾：WriteFileTool CT.None bug（已修）、IgnoreFilter 已接入 WriteFile/EditFile/Bash/PowerShell、git-bash PATH prepend 已实装。
+
+## Phase 17 — IOutputTruncator 抽象（✅）
+
+新增 Core/Interfaces/IOutputTruncator.cs + Agents/Tools/OutputTruncator.cs（surrogate-safe 64K 查表，50KB+2000行双截）；BashTool/PowerShellTool/RunScriptTool 删除重复 TruncateStream 静态方法，改为构造注入 IOutputTruncator。10 个新测试含 surrogate pair 场景。
+- 430 tests / 0 fail
+
+## Phase 18 — Subagent/Task 工具（✅）
+
+主 agent 调 Task 工具时通过 SubagentFactory 造隔离子 agent（独立 ChatClientAgent + session，不复用）跑短命任务；工具白名单走 DefaultTools.CreateReadOnlyToolSet（Read/Glob/Grep/Explore，不挂 Write/Edit/Bash/PowerShell/RunScript），UseFunctionInvocation.MaximumIterationsPerRequest=8。
+
+## Phase 19 — smart-explore AST（✅）
+
+新增 ExploreTool（基于 tree-sitter），四种 action：outline / class / function / references；限定 .cs 文件，输出 ≤5KB 自动截断。走 WorkspacePathResolver + IgnoreFilter + SensitivePathMatcher（越界不审批，sensitive 仍走 approval）。CSharpQueryCatalog/CSharpAstParser 抽象 + Parser/Language/Query 缓存。
+
+## Phase 20 — /compact LLM 摘要（✅）
+
+LlmSummaryChatReducer 实现 IChatReducer（MEAI 稳定 API，非 MAF Experimental SummarizationCompactionStrategy），复用主 chat pipeline 把老消息压成 Summary + 保留最近 N 条；LLM 抛异常时返原 list 不破坏流程。AgentFactory 新增 SummarizationMode（Off/Truncate/Llm），装配到 InMemoryChatHistoryProvider；ChatLoop 加 /compact 命令触发手动压缩。
+
+## Phase 21 — ChatDisplay 测试桩 + 基础 e2e（✅）
+
+ChatDisplay 去掉 `sealed` + 关键渲染方法改 `virtual`，派生 TestChatDisplay 拦截渲染，避开 Spectre.Console 真实 TTY。新增 ChatLoopTests + ChatLoopCommandTests + ChatLoopStreamTests + LeakedToolCallParserTests（多模型 wrapper 格式 + leaked XML 重试）。
+
+## Phase 22 — 6 条 e2e 集成测试（✅）
+
+新增 ChatLoopE2ETests（6 条端到端场景）：多工具串联（Read+Glob+Grep）/ 审批流 OutsideWorkspace 拒绝 / Subagent 链（主 Task 嵌套 Read）/ 流式 Cancellation 干净退出 / Leaked ToolCall 兜底 / Session 持久化 round-trip。用 FakeChatClient + 真实 AgentFactory 跑 ChatLoop.RunAsync 完整流程，断言渲染层（CapturedChunks）+ 事件流顺序（FakeFrameworkTrace.Published）+ Agent 副作用（FakeChatClient.Calls）。
+- 441 tests / 0 fail（1 skip, 总 442）

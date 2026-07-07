@@ -42,6 +42,17 @@ namespace ClawCode.TUI.Configuration
             configRoot.GetSection("Session").Bind(appConfig.Session);
             configRoot.GetSection("Web").Bind(appConfig.Web);
             configRoot.GetSection("Skills").Bind(appConfig.Skills);
+            // 开发/调试开关 —— 默认 false(生产安全),用户可在 appsettings.json
+            //   的 "Debug" 段打开,或者通过 $env:DEBUG__INCLUDE_DETAILED_ERRORS=true
+            //   (ConfigurationBuilder 自动把 env var 双下划线转嵌套 section)
+            configRoot.GetSection("Debug").Bind(appConfig.Debug);
+            // Phase 20:Summarization 是顶层字符串字段(不是 section),用 GetValue 直接读
+            //   合法值 "off" / "truncate" / "llm",其它值(空 / 拼错)走 record 默认 "truncate"
+            var summarizationValue = configRoot.GetValue<string>("Summarization");
+            if (!string.IsNullOrWhiteSpace(summarizationValue))
+            {
+                appConfig = appConfig with { Summarization = summarizationValue.Trim() };
+            }
             return appConfig;
         }
 
@@ -100,6 +111,11 @@ namespace ClawCode.TUI.Configuration
                         MaxContentLength = 100_000,
                         TimeoutMs = 15_000
                     },
+                    // Phase 20:会话历史压缩策略
+                    //   "off"      = 不压缩,history 无限增长(短会话 / debug 用)
+                    //   "truncate" = 限 40 条,丢最老的(默认,轻量,无 LLM 开销)
+                    //   "llm"      = 调 LLM 压成摘要 + 保留最后 6 条(长会话保语义,有 LLM 调用成本)
+                    Summarization = "truncate",
                     McpServers = new Dictionary<string, McpServerConfig>()
                 };
 

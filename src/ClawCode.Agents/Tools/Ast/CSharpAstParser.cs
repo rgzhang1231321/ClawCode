@@ -15,7 +15,9 @@ namespace ClawCode.Agents.Tools.Ast
     ///   - 第二参:function 名,是 dll 里的导出函数(tree_sitter_c_sharp)
     ///   - 单参 ctor 会走不同 query path,LanguageNotFound 抛出 —— 后续加新语言子类要照此双参格式
     ///
-    /// ExploreTool 还在调本类的实例 Parse / GetOrCreateQuery,以及静态 GetNodeText(Phase 2 迁完后可删)。
+    /// Phase 2 后 ExploreTool 不再直接持有 CSharpAstParser 实例,
+    /// 改走 LanguageParserRegistry.ForExtension(".cs") 拿到本类实例;
+    /// CSharpSymbolExtractor 也通过本类调 Parse / GetOrCreateQuery。
     /// </summary>
     internal sealed class CSharpAstParser : LanguageParserBase
     {
@@ -28,11 +30,5 @@ namespace ClawCode.Agents.Tools.Ast
         /// 不缓存为 static 是为了让基类的 QueryCache 在跨语言共享时不依赖具体子类实例的初始化顺序。
         /// </summary>
         protected override Language NativeLanguage => new Language("tree-sitter-c-sharp", "tree_sitter_c_sharp");
-
-        /// <summary>
-        /// 拿 node 在源文件里的整段文本。转发给 LanguageParserBase.GetNodeText。
-        /// ExploreTool 还在调 CSharpAstParser.GetNodeText(Phase 2 迁到 SymbolExtractor 后可删)。
-        /// </summary>
-        public static new string GetNodeText(Node node) => LanguageParserBase.GetNodeText(node);
     }
 }

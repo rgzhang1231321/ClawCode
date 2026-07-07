@@ -15,7 +15,8 @@ namespace ClawCode.Tests.TestHelpers
         public List<(string ToolName, string ArgsJson)> ApprovalCalls { get; } = new();
 
         // 记录越界访问审批调用:ReadFileTool 主要走这个
-        public List<(string Operation, string Path)> WorkspaceCalls { get; } = new();
+        // 含可选 diffPreview:Edit 越界传,其它工具 null
+        public List<(string Operation, string Path, string? DiffPreview)> WorkspaceCalls { get; } = new();
 
         // 预设决策:测试可以改这两个值模拟"用户批准/拒绝"
         public ToolApprovalDecision NextWorkspaceDecision { get; set; } = new(true, "fake-approve");
@@ -27,9 +28,13 @@ namespace ClawCode.Tests.TestHelpers
             return ValueTask.FromResult(NextApprovalResult);
         }
 
-        public ValueTask<ToolApprovalDecision> RequestOutsideWorkspaceAccessAsync(string operation, string path, CancellationToken cancellationToken = default)
+        public ValueTask<ToolApprovalDecision> RequestOutsideWorkspaceAccessAsync(
+            string operation,
+            string path,
+            string? diffPreview = null,
+            CancellationToken cancellationToken = default)
         {
-            WorkspaceCalls.Add((operation, path));
+            WorkspaceCalls.Add((operation, path, diffPreview));
             return ValueTask.FromResult(NextWorkspaceDecision);
         }
     }

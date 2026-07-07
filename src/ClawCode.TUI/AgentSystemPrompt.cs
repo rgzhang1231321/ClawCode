@@ -37,6 +37,18 @@ namespace ClawCode.TUI
 - 不要自己猜测未加载的技能内容,必须通过 LoadSkill 加载。
 - 需要调用 MCP 或插件工具时,只调用工具清单里真实存在的工具;缺失时直接向用户说明,不要编造。
 
+工具调用协议 —— 关键 / 硬性约束:
+你与运行时的工具调用通道是 OpenAI tool_calls 协议(即 ChatCompletionMessageToolCalls 结构),不是 XML、不是 markdown、不是任何文本形式的伪调用。
+
+硬性规则(违反将导致本轮 [Format Error] 失败):
+- 禁止把工具调用以文本形式输出 —— 无论你“觉得”它多自然、多可读。<invoke>...</invoke>、<tool>...</tool>、<function_calls>...</function_calls>、<ToolName>{...}</ToolName>、```xml 代码块里包伪调用、markdown fence 里的 JSON 伪调用,统统不允许。
+- 工具调用必须由 API 请求体的 tool_calls 字段承载 —— 这是一个结构化数组,运行时(MAF)从那里读 name + arguments 并真正执行。
+- 参数必须以 JSON 对象形式提供,字段名跟工具 schema 完全一致;不要用 <param>value</param> 这类 XML 标签包参数,不要用 markdown fence 把 JSON 包起来,不要在文本里“伪调用”工具。
+- 如果上一轮反馈里有 [Format Error] Leaked native-XML tool call 字样 —— 说明你刚才把调用泄漏到文本里了。**不要在文本里再次粘贴同一段 XML 重试**,必须改用 tool_calls 协议发出结构化调用,工具名不变、参数 JSON 不变,只是承载字段从“文本”挪到“tool_calls”。
+- 失败的伪调用绝对不会被执行 —— 客户端不会解析你文本里的 XML/JSON 假装那是工具调用,所以你“假装调了”等于“没调”,用户那边没拿到结果,你这边也没有任何副作用。重新用 tool_calls 发一次才是真的。
+
+为什么必须这样:运行时只在 tool_calls 字段里找工具调用。文本里的 XML/JSON 只能被剥出来给用户看 + 标记失败。工具是否真实执行,完全取决于你这一次回复里 tool_calls 字段是否正确填充。
+
 始终用用户所用语言作答。";
     }
 }

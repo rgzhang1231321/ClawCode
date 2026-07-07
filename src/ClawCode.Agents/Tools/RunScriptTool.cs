@@ -1,3 +1,4 @@
+using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
 using System;
 using System.Collections.Generic;
@@ -39,6 +40,8 @@ namespace ClawCode.Agents.Tools
     public sealed class RunScriptTool
     {
         private const int MinTimeoutMs = 1_000;
+        // 输出截断限制:50KB / 2000 行(透传给 IOutputTruncator;常量保留做 options 默认值)
+        //   Phase 17 起改用共享 OutputTruncator,顺手把旧版 GetByteCount+GetBytes(没 surrogate 感知)换掉
         private const int MaxOutputBytes = 50_000;
         private const int MaxOutputLines = 2_000;
 
@@ -49,6 +52,9 @@ namespace ClawCode.Agents.Tools
         private readonly int _defaultTimeoutMs;
         private readonly int _maxTimeoutMs;
         private readonly int _previewLines;
+        // Phase 17:截断器抽到 IOutputTruncator 后面用;null 时兜底 new OutputTruncator()
+        //   默认 null 保兼容(老调用方不传也能跑)
+        private readonly IOutputTruncator _truncator;
 
         public RunScriptTool(
             string? workspaceRoot = null,
@@ -58,7 +64,8 @@ namespace ClawCode.Agents.Tools
             int defaultTimeoutMs = 30_000,
             int maxTimeoutMs = 300_000,
             int previewLines = 50,
-            IProcessRunner? runner = null)
+            IProcessRunner? runner = null,
+            IOutputTruncator? truncator = null)
         {
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
@@ -69,6 +76,7 @@ namespace ClawCode.Agents.Tools
             _defaultTimeoutMs = defaultTimeoutMs;
             _maxTimeoutMs = maxTimeoutMs;
             _previewLines = previewLines;
+            _truncator = truncator ?? new OutputTruncator();
         }
 
         [Description("Execute a script file using a whitelisted interpreter. " +
@@ -118,7 +126,7 @@ namespace ClawCode.Agents.Tools
                 {
                     return $"[Access Denied] Path '{scriptPath}' is outside workspace root '{_paths.WorkspaceRoot}' and no approval callback is registered.";
                 }
-                var dirDecision = await _approval.RequestOutsideWorkspaceAccessAsync("runscript", access.Path, cancellationToken).ConfigureAwait(false);
+                var dirDecision = await _approval.RequestOutsideWorkspaceAccessAsync("runscript", access.Path, cancellationToken: cancellationToken).ConfigureAwait(false);
                 if (!dirDecision.Approved)
                 {
                     return $"[Access Denied] {dirDecision.Reason ?? "user denied access to path outside workspace"}";
@@ -180,8 +188,12 @@ namespace ClawCode.Agents.Tools
             }
 
             // (9) 输出截断 + 格式化
-            var (stdout, _) = TruncateOutput(result.Stdout, "stdout");
-            var (stderr, _) = TruncateOutput(result.Stderr, "stderr");
+            //    Phase 17:删掉本地 TruncateOutput(旧版 GetByteCount+GetBytes 没 surrogate 感知),
+            //    改用共享 IOutputTruncator(行为兼容 —— 默认 50KB/2000 行/label)
+            var stdoutOpt = new OutputTruncatorOptions(MaxOutputBytes, MaxOutputLines, "stdout");
+            var stderrOpt = new OutputTruncatorOptions(MaxOutputBytes, MaxOutputLines, "stderr");
+            var (stdout, _) = _truncator.Truncate(result.Stdout, stdoutOpt);
+            var (stderr, _) = _truncator.Truncate(result.Stderr, stderrOpt);
             return FormatResult(interpreter, scriptPath, sanitizedArgs, workingDir, timeout, result, stdout, stderr);
         }
 
@@ -241,60 +253,6 @@ namespace ClawCode.Agents.Tools
             {
                 return "(could not read script preview)";
             }
-        }
-
-        // =====================================================================
-        // 输出截断(简化版,基准容量跟 BashTool 一致)
-        // =====================================================================
-        private static (string truncated, bool wasTruncated) TruncateOutput(string content, string label)
-        {
-            if (string.IsNullOrEmpty(content))
-            {
-                return (content, false);
-            }
-
-            var truncated = content;
-
-            // 按字节截
-            if (Encoding.UTF8.GetByteCount(content) > MaxOutputBytes)
-            {
-                var bytes = Encoding.UTF8.GetBytes(content);
-                truncated = Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, MaxOutputBytes));
-                // 避免截断在代理对中间
-                while (truncated.Length > 0 && char.IsHighSurrogate(truncated[^1]))
-                {
-                    truncated = truncated[..^1];
-                }
-            }
-
-            // 按行截
-            var lines = truncated.Length > 0 ? truncated.Count(c => c == '\n') + 1 : 0;
-            if (lines > MaxOutputLines)
-            {
-                var lineCount = 0;
-                for (var i = 0; i < truncated.Length; i++)
-                {
-                    if (truncated[i] == '\n')
-                    {
-                        lineCount++;
-                        if (lineCount == MaxOutputLines)
-                        {
-                            truncated = truncated[..i];
-                            break;
-                        }
-                    }
-                }
-            }
-
-            var wasTruncated = truncated.Length < content.Length;
-            if (wasTruncated)
-            {
-                var finalBytes = Encoding.UTF8.GetByteCount(truncated);
-                var finalLines = truncated.Length > 0 ? truncated.Count(c => c == '\n') + 1 : 0;
-                var origLines = content.Length > 0 ? content.Count(c => c == '\n') + 1 : 0;
-                truncated += $"\n[{label} truncated: showing {finalBytes} of {Encoding.UTF8.GetByteCount(content)} bytes, {finalLines}+ of {origLines} lines]";
-            }
-            return (truncated, wasTruncated);
         }
 
         // =====================================================================

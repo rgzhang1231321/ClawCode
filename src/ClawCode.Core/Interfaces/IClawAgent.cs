@@ -41,5 +41,22 @@ namespace ClawCode.Core.Interfaces
         /// 解析失败/格式不符返回 false(不抛,交调用方决定提示用户)。
         /// </summary>
         ValueTask<bool> RestoreSessionAsync(string sessionJson, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Phase 20:手动压缩当前会话历史,把"老消息"压成摘要,保留最近 N 条原样。
+        /// 调用方拿到 <see cref="CompactResult"/>(before/after/strategy) 决定要不要展示。
+        /// 无活跃会话返回 <c>CompactResult(0, 0, "no session")</c>(非错误,刚启动还没聊)。
+        /// summarization=off 模式下此方法实现是 no-op(返 (current, current, "off"))。
+        /// </summary>
+        Task<CompactResult> CompactAsync(CancellationToken cancellationToken = default);
     }
+
+    /// <summary>
+    /// Phase 20:压缩结果值对象。Before / After 是消息数(可用来给用户展示"压了多少");
+    /// Strategy 是策略名("truncate" / "llm" / "off" / "no session")。
+    /// </summary>
+    /// <param name="Before">压缩前消息数。</param>
+    /// <param name="After">压缩后消息数。</param>
+    /// <param name="Strategy">策略名("truncate" / "llm" / "off" / "no session" / "error")。</param>
+    public readonly record struct CompactResult(int Before, int After, string Strategy);
 }

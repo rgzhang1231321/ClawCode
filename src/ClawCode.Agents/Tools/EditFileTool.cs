@@ -1,8 +1,11 @@
-﻿using ClawCode.Core.Observability;
+using ClawCode.Core.Observability;
+using ClawCode.Core.Security;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Text;
+using System.Text.Json;
 
 namespace ClawCode.Agents.Tools
 {
@@ -15,15 +18,18 @@ namespace ClawCode.Agents.Tools
     ///   - 找不到(0 次)→ 抛 InvalidOperationException,LLM 看错误信息调整 oldContent
     ///   - 多匹配(≥2 次)→ 抛 InvalidOperationException,LLM 加更多上下文缩小范围
     /// 这样设计是为了**安全**:Edit 不能误伤,任何"模糊"都让 LLM 重来
-    /// 
-    /// 流程:
+    ///
+    /// 流程(Phase Y 加 diff preview 后):
+    ///   (0) 参数兜底 + 权限策略检查
     ///   (1) WorkspacePathResolver 解析路径(归一化 + 越界判断)
-    ///   (2) 越界处理:strictMode=true 抛;false 调 approval(operation="edit")
-    ///   (3) 文件存在性检查
-    ///   (4) 读全文(UTF-8)
-    ///   (5) IndexOf 找 oldContent(Ordinal 严格匹配)
-    ///   (6) 唯一性检查:从 indexOfMatch+oldContent.Length 再找一次
-    ///   (7) 拼接新内容 + 写回(UTF-8 无 BOM)
+    ///   (2) 文件存在性检查
+    ///   (3) 读全文 + oldContent 唯一性检查 + 拼接新内容
+    ///   (4) 越界 / 敏感路径审批 —— 带 diff preview(让用户看到"会改成什么样")
+    ///   (5) 写回(UTF-8 无 BOM)
+    ///
+    /// Phase Y 调整:diff preview 需要先读文件,所以读文件从原来的 (5) 提前到 (3)。
+    /// 副作用:outside 文件的"File Not Found"错误会在审批前返回(原来要等用户批完才发现)。
+    /// 这个 side-channel 在 Edit 调用本身就能被滥用,差异可控。
     /// </remarks>
     public sealed class EditFileTool
     {
@@ -31,14 +37,28 @@ namespace ClawCode.Agents.Tools
         //   approval 字段保持可空(跟兄弟工具一致),caller 不传也能跑
         private readonly WorkspacePathResolver _paths;
         private readonly IFrameworkApprovalCallback? _approval;
+        private readonly ICommandPermissionPolicy _permissions;
+        // 敏感路径探测:命中 SSH key / .env / id_rsa 等仍走审批(无论是否越界)
+        //   写敏感路径比读更危险 —— Edit 改 .env 会注入恶意 secrets,改 id_rsa 会替换 SSH key
+        //   命中走 approval,严格模式直接抛
+        private readonly SensitivePathMatcher? _sensitive;
+        // 编译产物过滤:挡 bin/ obj/ node_modules/ .git/ 等(跟 Read/Write/Grep/Glob 同款)
+        //   Edit 改编译产物是浪费(下次 build 覆盖),也防 LLM 不小心改 .git/ 破坏 VCS
+        //   越界写不走这步(用户已通过越界审批/严格模式,有自己的理由)
+        private readonly IgnoreFilter _ignoreFilter;
 
-        public EditFileTool(string? workspaceRoot = null, IFrameworkApprovalCallback? approval = null, bool strictMode = false)
+        public EditFileTool(
+            string? workspaceRoot = null,
+            IFrameworkApprovalCallback? approval = null,
+            bool strictMode = false,
+            ICommandPermissionPolicy? permissions = null,
+            SensitivePathMatcher? sensitivePaths = null)
         {
-            // 每个 EditFileTool 实例独立一个 WorkspacePathResolver
-            // Phase 5 暂时每个工具都 self-contained(简单清晰)
-            // Phase 6+ 5 个工具可共享一个 resolver
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
+            _permissions = permissions ?? new AllowAllPolicy();
+            _sensitive = sensitivePaths;
+            _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
         }
 
         [Description("Edit a file by replacing an exact string match with new content. " +
@@ -68,72 +88,138 @@ namespace ClawCode.Agents.Tools
                 return "[Error] EditFile requires a non-null 'newContent' argument.";
             }
 
-            // (1) 解析路径(归一化 + 越界判断)—— 跟 Read/Write 一模一样的入口
-            var access = _paths.ResolveFilePath(path);
-            // (2) 越界处理 —— 跟 Read/Write 一模一样的模式
-            if (access.IsOutsideWorkspace)
+            // ===== 第 0 步:权限策略(Phase X 新增)=====
+            //   跟 WriteFileTool 完全同款:policy.Deny → [Blocked],policy.Ask → approval
+            //   工具名 "Edit"(跟 "Write" 平级,不是 "Bash" 类)
+            var decision = _permissions.Evaluate("Edit", path);
+            if (decision.Verdict == CommandVerdict.Deny)
             {
-                // 2a) 没注册 approval callback → 无法问用户,直接拒绝
+                return FormatBlocked(path, decision.Reason);
+            }
+            if (decision.Verdict == CommandVerdict.Ask)
+            {
                 if (_approval is null)
                 {
-                    return $"[Access Denied] Path '{path}' is outside workspace root '{_paths.WorkspaceRoot}' and no approval callback is registered.";
+                    return FormatBlocked(path, "approval required but no callback registered");
                 }
-                // 2b) 调 approval callback —— 注意 operation="edit"(不是 "read"/"write")
-                // UI/审计/策略据此区分这次操作的类型(弹窗文案、日志分类、白名单都靠这个)
-                var decision = await _approval.RequestOutsideWorkspaceAccessAsync("edit", access.Path, cancellationToken).ConfigureAwait(false);
-                if (!decision.Approved)
+                var argsJson = JsonSerializer.Serialize(new { path, oldContentPreview = oldContent.Length > 100 ? oldContent[..100] + "..." : oldContent });
+                var approved = await _approval.RequestApprovalAsync("edit", argsJson, cancellationToken).ConfigureAwait(false);
+                if (!approved)
                 {
-                    return $"[Access Denied] {decision.Reason ?? "user denied access to path outside workspace"}";
+                    return FormatBlocked(path, "user denied approval");
                 }
             }
+
+            // (1) 解析路径(归一化 + 越界判断)—— 跟 Read/Write 一模一样的入口
+            var access = _paths.ResolveFilePath(path);
             var resolvedPath = access.Path;
-            // (3) 文件存在性检查 —— Edit 不能凭空创建文件(创建是 Write 的活)
-            // 不存在就抛 FileNotFoundException,LLM 看错误会改用 WriteFileTool
+            var needsApproval = access.IsOutsideWorkspace
+                || _sensitive?.IsSensitive(resolvedPath) == true;
+
+            // (1.5) 编译产物过滤 —— 跟 ReadFileTool/WriteFileTool/GrepTool/GlobTool 同款
+            //   bin/ obj/ node_modules/ .git/ 等一律不改(下次 build 覆盖 / 改 VCS 是大事故)
+            //   越界写不走这步(用户已通过越界审批/严格模式,有自己的理由;不能用 ignore 再挡一次)
+            //   放在 File.Exists 检查之前 → ignore 命中直接返,根本不去碰磁盘
+            if (!access.IsOutsideWorkspace)
+            {
+                var relPath = Path.GetRelativePath(_paths.WorkspaceRoot, resolvedPath).Replace('\\', '/');
+                if (_ignoreFilter.ShouldIgnore(relPath))
+                {
+                    return $"[Ignored] {path}: matched ignore filter (compiled artifact or VCS metadata). " +
+                           $"If you really need to edit here, ask the user to add a .clawcodeignore override.";
+                }
+            }
+
+            // (2) 文件存在性检查 —— Edit 不能凭空创建文件(创建是 Write 的活)
+            //   Phase Y 调整:提前到这里(原来是第 3 步),为了让 diff preview 在审批前可用
+            //   副作用:outside 文件的 "File Not Found" 错误提前到审批前暴露(原来是审批后才暴露)
             if (!File.Exists(resolvedPath))
             {
                 return $"[File Not Found] {path}";
             }
-            // ===== 读 + IndexOf + 写 包进 try/catch =====s
+
             string updatedContent;
-            // 写回:UTF-8 无 BOM(跟 WriteFileTool 一样的编码策略)
-            //   File.WriteAllTextAsync:异步写,跟方法签名 async 对齐
-            //   ConfigureAwait(false):库代码,不需要回原 SynchronizationContext
+            string? diffPreview = null;
             var utf8NoBom = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
             try
             {
                 var originalContent = File.ReadAllText(resolvedPath, System.Text.Encoding.UTF8);
-                // (5) 第一次找:Ordinal 严格匹配
+                // (3a) 第一次找:Ordinal 严格匹配
                 //   Ordinal vs CurrentCulture:"i" 在土耳其语里 CurrentCulture 匹配成 "İ"
                 //   Edit 工具不能容忍这种"文化差异"——必须严格 byte-for-byte
                 //   IndexOf 返回 -1 表示没找到
                 var indexOfMatch = originalContent.IndexOf(oldContent, StringComparison.Ordinal);
-                // (6a) 找不到 → 抛 InvalidOperationException(不是 Access Denied,是逻辑错误)
-                // 错误信息明确告诉 LLM:可能是空格/缩进/换行/特殊字符对不上
+                // (3b) 找不到 → 抛 InvalidOperationException(不是 Access Denied,是逻辑错误)
                 if (indexOfMatch == -1)
                 {
                     return $"[Edit Error] {path}: oldContent not found in file. Check whitespace, indentation, line endings.";
                 }
-                // (6b) 多匹配 → 业务逻辑错,返回字符串
-                //(6b) 唯一性检查 —— 这是 EditFileTool 的** 核心安全机制**
-                // 从 indexOfMatch + oldContent.Length 往后找第二个匹配
-                //   如果还能找到 → 至少有两个匹配 → "模糊" → 抛错让 LLM 加上下文
-                // 不允许"模糊替换"是 Edit 跟 Write/Read 的本质区别:
-                //   Write 是"我说啥就写啥",Read 是"我说啥就读啥",Edit 是"我说改 X 但 X 有好几个"
+                // (3c) 多匹配 → 业务逻辑错,返回字符串
+                // 唯一性检查 —— 这是 EditFileTool 的** 核心安全机制**
                 if (originalContent.IndexOf(oldContent, indexOfMatch + oldContent.Length, StringComparison.Ordinal) != -1)
                 {
                     return $"[Edit Error] {path}: oldContent appears multiple times. Include more surrounding context to make it unique.";
                 }
-                //
-                // (7) 拼接新内容 —— 三段拼起来
-                //   before: original[0..indexOfMatch]              → 原文件从开头到匹配点之前
-                //   middle: newContent                              → 替换进去的新内容
-                //   after:  original[indexOfMatch + oldContent.Length..] → 原文件从匹配点之后到末尾
-                // 用 Substring 不用 string.Concat/Span:对学习者更直观,跟 ClawAgent 写法一致
+                // (3d) 拼接新内容 + 计算 diff preview(只在需要审批时算)
                 updatedContent = originalContent.Substring(0, indexOfMatch)
                     + newContent
                     + originalContent.Substring(indexOfMatch + oldContent.Length);
-                // 写回
+                if (needsApproval)
+                {
+                    diffPreview = DiffRenderer.MakeUnified(originalContent, updatedContent, path, contextLines: 3);
+                }
+            }
+            catch (IOException ex)
+            {
+                return $"[Edit Error] {path}: {ex.Message}";
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return $"[Edit Error] {path}: {ex.Message}";
+            }
+
+            // (4) 越界 / 敏感路径审批(带 diff preview)
+            //   顺序:先 outside,再 sensitive —— 跟原代码一致
+            //   两处都传 diffPreview,让用户在拍板前看到"会改成什么样"
+            if (access.IsOutsideWorkspace)
+            {
+                if (_paths.StrictMode)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Path '{path}' resolves outside the workspace root '{_paths.WorkspaceRoot}'.");
+                }
+                if (_approval is null)
+                {
+                    return $"[Access Denied] Path '{path}' is outside workspace root '{_paths.WorkspaceRoot}' and no approval callback is registered.";
+                }
+                var decision2 = await _approval.RequestOutsideWorkspaceAccessAsync("edit", access.Path, diffPreview, cancellationToken).ConfigureAwait(false);
+                if (!decision2.Approved)
+                {
+                    return $"[Access Denied] {decision2.Reason ?? "user denied access to path outside workspace"}";
+                }
+            }
+            if (_sensitive?.IsSensitive(resolvedPath) == true)
+            {
+                if (_paths.StrictMode)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Refusing to edit sensitive path '{path}' in strict mode.");
+                }
+                if (_approval is null)
+                {
+                    return $"[Access Denied] Path '{path}' matches a sensitive-path pattern and no approval callback is registered.";
+                }
+                var sensDecision = await _approval.RequestOutsideWorkspaceAccessAsync("edit-sensitive", resolvedPath, diffPreview, cancellationToken).ConfigureAwait(false);
+                if (!sensDecision.Approved)
+                {
+                    return $"[Access Denied] {sensDecision.Reason ?? $"sensitive path '{path}' denied"}";
+                }
+            }
+
+            // (5) 写回 —— UTF-8 无 BOM,跟 WriteFileTool 一样的编码策略
+            try
+            {
                 await File.WriteAllTextAsync(resolvedPath, updatedContent, utf8NoBom, cancellationToken).ConfigureAwait(false);
             }
             catch (IOException ex)
@@ -144,12 +230,15 @@ namespace ClawCode.Agents.Tools
             {
                 return $"[Edit Error] {path}: {ex.Message}";
             }
-            catch (Exception ex)
-            {
-                return $"[Edit Error] {path}: {ex.Message}";
-            }
+
             // 返回结果:让 LLM 知道成功 + 改了多大一块(字符数 LLM 能直接判断"改对了没")
             return $"Successfully replaced {oldContent.Length} characters with {newContent.Length} characters in file: {path}.";
+        }
+
+        // 跟 WriteFileTool.FormatBlocked 同款前缀风格
+        private static string FormatBlocked(string path, string? reason)
+        {
+            return $"[Blocked] edit: {path}\nReason: {reason ?? "policy denied"}";
         }
     }
 }

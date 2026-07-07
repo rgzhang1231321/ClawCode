@@ -20,5 +20,9 @@ namespace ClawCode.Agents.Tools.Ast
         public const string Import = "import";
         public const string Module = "module";
         public const string Macro = "macro";
+        // Phase 5:TypeScript type alias(`type Foo = { x: number }`)—— TS only
+        public const string TypeAlias = "typealias";
+        // Phase 7:Java enum constant(`enum Color { RED, GREEN }` 里的 RED/GREEN)
+        public const string EnumConstant = "enumconst";
     }
 }

@@ -1,4 +1,5 @@
 ﻿using ClawCode.Core.Observability;
+using ClawCode.Core.Security;
 using Microsoft.Extensions.AI;
 using System;
 using System.Collections.Generic;
@@ -17,26 +18,35 @@ namespace ClawCode.Agents.Tools
     ///   2) shell 工具不走文件工具的 approval 包装,有自己的 permission policy 流
     ///   3) 测试可以 mock 一边不影响另一边
     ///   4) 配置驱动时(Phase 9 appsettings.json)可以单独开/关其中一组
-    /// 
+    ///
     /// 调用方按需 concat 两者(本项目 TUI 都开,生产 Gateway 可能只开文件集)
+    ///
+    /// Phase X 起,CreateFileToolSet 也接收 ICommandPermissionPolicy:
+    ///   - Write / Edit 拿 policy hook(读/glob/grep 默认不接 policy,跟 Bash/PowerShell 同款)
+    ///   - 只有 policy.Allow 才直通,policy.Deny 直接 [Blocked],policy.Ask 走 approval
+    ///   - 配置跟 shell 共用一份(Tools.Allow / Tools.Deny),用户写 "Write(/etc/**)" 这样的规则
     /// </remarks>
     public static class DefaultTools
     {
         /// <summary>
-        /// 5 个文件工具(Read/Write/Edit/Glob/Grep),共享 workspaceRoot/approval/strictMode。
+        /// 5 个文件工具(Read/Write/Edit/Glob/Grep),共享 workspaceRoot/approval/strictMode/permissions/sensitivePaths。
+        /// Phase X 起,Write/Edit 接收 permissions 做 policy hook(Read/Glob/Grep 默认不接,跟 Bash 同款)。
+        /// 5 个工具都接收 sensitivePaths 做 content-based 路径检查(无论越界与否,命中 SSH key/.env/id_rsa 等仍走审批)。
         /// </summary>
         public static AIFunction[] CreateFileToolSet(
             string? workspaceRoot = null,
             IFrameworkApprovalCallback? approval = null,
-            bool strictMode = false)
+            bool strictMode = false,
+            ICommandPermissionPolicy? permissions = null,
+            SensitivePathMatcher? sensitivePaths = null)
         {
             return new AIFunction[]
             {
-                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode).ReadFileAsync),
-                AIFunctionFactory.Create(new WriteFileTool(workspaceRoot, approval, strictMode).WriteFileAsync),
-                AIFunctionFactory.Create(new EditFileTool(workspaceRoot, approval, strictMode).EditFileAsync),
-                AIFunctionFactory.Create(new GlobTool(workspaceRoot, approval, strictMode).GlobAsync),
-                AIFunctionFactory.Create(new GrepTool(workspaceRoot, approval, strictMode).GrepAsync),
+                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode, sensitivePaths).ReadFileAsync),
+                AIFunctionFactory.Create(new WriteFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).WriteFileAsync),
+                AIFunctionFactory.Create(new EditFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).EditFileAsync),
+                AIFunctionFactory.Create(new GlobTool(workspaceRoot, approval, strictMode, sensitivePaths).GlobAsync),
+                AIFunctionFactory.Create(new GrepTool(workspaceRoot, approval, strictMode, sensitivePaths).GrepAsync),
             };
         }
 
@@ -108,6 +118,61 @@ namespace ClawCode.Agents.Tools
                 }
             }
             return tools.ToArray();
+        }
+
+        /// <summary>
+        /// smart-explore 工具(Phase 19):用 tree-sitter 看 C# 文件结构,省 LLM context。
+        /// 4 个 action:outline / class / function / references
+        /// 走 ReadFileTool 同款模板:workspaceRoot/approval/strictMode/sensitivePaths
+        ///   越界读不审批(strictMode 仍可被 SensitivePathMatcher 利用)
+        /// </summary>
+        public static AIFunction CreateExploreTool(
+            string? workspaceRoot = null,
+            IFrameworkApprovalCallback? approval = null,
+            bool strictMode = false,
+            SensitivePathMatcher? sensitivePaths = null)
+        {
+            return AIFunctionFactory.Create(
+                new ExploreTool(workspaceRoot, approval, strictMode, sensitivePaths).ExploreAsync);
+        }
+
+        /// <summary>
+        /// 只读工具集(Phase 18 Subagent 用)—— 显式只列 ReadFileTool / GlobTool / GrepTool / ExploreTool。
+        /// 严格白名单,绝不包含 WriteFile/EditFile/Bash/PowerShell/RunScript。
+        ///
+        /// 跟 <see cref="CreateFileToolSet"/> 的关键区别:
+        ///   - CreateFileToolSet = 5 个工具(Read/Write/Edit/Glob/Grep),给主 agent 用
+        ///   - CreateReadOnlyToolSet = 4 个工具(Read/Glob/Grep/Explore),给子 agent 用
+        ///   两个独立工厂(不共用代码)是有意的:防止子 agent 配置改动意外引入写工具,
+        ///   也防止主 agent 以后加写工具时,子 agent 跟着泄露。
+        ///
+        /// 参数:
+        ///   - workspaceRoot:ReadFile 越界判断用
+        ///   - approval:敏感路径(SSH key / .env 等)命中时调
+        ///   - sensitivePaths:content-based 探测,跟 Read/Glob/Grep 同款
+        ///   - includeExplore:默认 true(Phase 19 探索工具),测试可关掉
+        /// </summary>
+        public static IReadOnlyList<AIFunction> CreateReadOnlyToolSet(
+            string? workspaceRoot = null,
+            IFrameworkApprovalCallback? approval = null,
+            bool strictMode = false,
+            SensitivePathMatcher? sensitivePaths = null,
+            bool includeExplore = true)
+        {
+            var tools = new List<AIFunction>
+            {
+                // ReadFileTool 永远在(子 agent 的核心工具)
+                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode, sensitivePaths).ReadFileAsync),
+                // GlobTool 跟 Read 同模板:strictMode/sensitivePaths
+                AIFunctionFactory.Create(new GlobTool(workspaceRoot, approval, strictMode, sensitivePaths).GlobAsync),
+                // GrepTool 跟 Read 同模板
+                AIFunctionFactory.Create(new GrepTool(workspaceRoot, approval, strictMode, sensitivePaths).GrepAsync),
+            };
+            if (includeExplore)
+            {
+                tools.Add(CreateExploreTool(workspaceRoot, approval, strictMode, sensitivePaths));
+            }
+            return tools;
         }
     }
 }

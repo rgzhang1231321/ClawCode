@@ -1,7 +1,9 @@
-﻿using ClawCode.Core.Observability;
+﻿using ClawCode.Core.Interfaces;
+using ClawCode.Core.Observability;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -43,8 +45,9 @@ namespace ClawCode.Agents.Tools
         private const int MaxTimeoutMs = 300_000;
 
         // 输出截断限制:50KB / 2000 行
-        // 50KB:一次 LLM 上下文能吃下的大致上限(dotnet build 错误可能 100KB,截一半 LLM 也能修)
-        // 2000 行:大项目 build 输出常见 5000+ 行,截到 2000 让 LLM 还能 grep 关键错误
+        //   透传给 IOutputTruncator;常量仍保留做 options 默认值组装
+        //   50KB:一次 LLM 上下文能吃下的大致上限(dotnet build 错误可能 100KB,截一半 LLM 也能修)
+        //   2000 行:大项目 build 输出常见 5000+ 行,截到 2000 让 LLM 还能 grep 关键错误
         private const int MaxOutputBytes = 50_000;
         private const int MaxOutputLines = 2_000;
 
@@ -52,21 +55,32 @@ namespace ClawCode.Agents.Tools
         private readonly IFrameworkApprovalCallback? _approval;
         private readonly ICommandPermissionPolicy _permissions;
         private readonly IProcessRunner _runner;
+        // 编译产物过滤:挡 bin/ obj/ node_modules/ .git/ 等(跟 Read/Write/Edit/Grep/Glob 同款)
+        //   bash 命令经常含 `rm -rf node_modules`、`find . -name '*.dll' -delete` 这种
+        //   命中 ignore 的工作区相对路径会先挡,避免破坏工具自身 / 误删编译产物
+        //   越界路径不参与(用户已通过越界审批/严格模式,有自己的理由)
+        private readonly IgnoreFilter _ignoreFilter;
+        // Phase 17:截断器抽到 IOutputTruncator 后面用;null 时兜底 new OutputTruncator()
+        //   默认 null 保兼容(老调用方不传也能跑)
+        private readonly IOutputTruncator _truncator;
 
         public BashTool(
             string? workspaceRoot = null,
             IFrameworkApprovalCallback? approval = null,
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
-            IProcessRunner? runner = null)
+            IProcessRunner? runner = null,
+            IOutputTruncator? truncator = null)
         {
             // 跟其他工具的"实例 + 构造注入"模板一致
-            // permission/runner 给 null 时用安全默认(AllowAllPolicy = 全 Ask;SystemProcessRunner = 真跑)
+            // permission/runner/truncator 给 null 时用安全默认(AllowAllPolicy = 全 Ask;SystemProcessRunner = 真跑;OutputTruncator = surrogate-safe)
             //   Phase 6 起步用默认,Phase 9 引入 appsettings.json 后从配置读
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
             _permissions = permissions ?? new AllowAllPolicy();
             _runner = runner ?? new SystemProcessRunner();
+            _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
+            _truncator = truncator ?? new OutputTruncator();
         }
 
         [Description("Execute a bash command and return stdout, stderr, and exit code. Subject to permission policy: 'deny' rules block immediately, 'ask' rules require explicit user approval, 'allow' rules pass through. Commands exceeding the timeout are killed (with process tree).")]
@@ -104,8 +118,11 @@ namespace ClawCode.Agents.Tools
                 {
                     return FormatBlocked(command, "approval required but no callback registered");
                 }
-                // 把要跑的命令序列化给 approval(UI 弹窗显示给用户看,带 cwd 和 timeout)
-                var argsJson = JsonSerializer.Serialize(new { command, cwd, timeoutMs });
+                // grant key 用命令"骨架"(路径 → <PATH>):批一次 rm <PATH> 后,rm /etc/y 也免问
+                //   不含路径的命令(如 `ls`)原样作为 grant key
+                //   替换 command 字段而不是加新字段:TuiApprovalCallback 用 command 作为 grant key,简单直接
+                var grantKey = BashPathExtractor.BuildGrantKey(command);
+                var argsJson = JsonSerializer.Serialize(new { command = grantKey, cwd, timeoutMs });
                 var approved = await _approval.RequestApprovalAsync("bash", argsJson, cancellationToken).ConfigureAwait(false);
                 if (!approved)
                 {
@@ -123,7 +140,7 @@ namespace ClawCode.Agents.Tools
                 {
                     return $"[Access Denied] Path '{cwd ?? "(workspace root)"}' is outside workspace root '{_paths.WorkspaceRoot}' and no approval callback is registered.";
                 }
-                var dirDecision = await _approval.RequestOutsideWorkspaceAccessAsync("exec", access.Path, cancellationToken).ConfigureAwait(false);
+                var dirDecision = await _approval.RequestOutsideWorkspaceAccessAsync("exec", access.Path, cancellationToken: cancellationToken).ConfigureAwait(false);
                 if (!dirDecision.Approved)
                 {
                     return $"[Access Denied] {dirDecision.Reason ?? "user denied access to path outside workspace"}";
@@ -131,15 +148,46 @@ namespace ClawCode.Agents.Tools
             }
             var workingDir = access.Path;
 
+            // (4.5) 编译产物过滤 —— 跟 Read/Write/Edit/Grep/Glob 同款
+            //   bash 跑的是命令不是单文件,用 BashPathExtractor 抽出所有绝对路径
+            //   逐个跟 IgnoreFilter 比,任意一个命中 → 整条命令拒绝(防 rm -rf node_modules 类操作)
+            //   越界路径不参与(用户已通过越界审批/严格模式,有自己的理由;不能用 ignore 再挡一次)
+            //   故意不解析相对路径(./bin/foo)—— BashPathExtractor 现状不抽,避免跟 LLM 自主的路径推断打架
+            foreach (var absPath in BashPathExtractor.ExtractAbsolutePaths(command))
+            {
+                if (!IsPathInsideWorkspace(absPath)) continue;  // 越界路径不参与 ignore 检查
+                var relPath = Path.GetRelativePath(_paths.WorkspaceRoot, absPath).Replace('\\', '/');
+                if (_ignoreFilter.ShouldIgnore(relPath))
+                {
+                    return $"[Ignored] bash: {command}\nReason: path '{absPath}' matched ignore filter (compiled artifact or VCS metadata). " +
+                           $"If you really need to operate on this path, ask the user to add a .clawcodeignore override.";
+                }
+            }
+
             // (5) Clamp timeout —— 防止 LLM 给 0(瞬间超时)或 int.MaxValue(永不超时)
             var timeout = Math.Clamp(timeoutMs ?? DefaultTimeoutMs, MinTimeoutMs, MaxTimeoutMs);
 
             // (6) 构造 ProcessSpec + Run
-            //    bash -c "command":整条命令作为 bash 脚本执行(支持管道 / 重定向 / 通配)
-            //    不用 RawArgs:那条路径要手写 shell quoting,容易注入
+            //    Phase 16b:git-bash `/etc/profile` 启动时会覆盖父进程 PATH(直接赋值,不是 prepend)
+            //    → dotnet 等父能解析的命令在 bash 里找不到
+            //    修法:在 bash -c 里 prepend 父进程 PATH 到 bash 的 PATH:
+            //      `export PATH="$PATH:<父PATH>"; <userCommand>`
+            //    - 父进程 PATH 从 Environment.GetEnvironmentVariable("PATH") 拿
+            //    - $PATH 留在前面(在 bash 自己 set 完之后再 prepend 父)→ git-bash 自带的路径不丢
+            //    - 父 PATH 转义掉 " ` $ 三种会破坏引号边界的字符 → 防止注入
+            //    - 父 PATH 为空(Linux 上罕见) → 不 wrap,行为同 Phase 6/6.1
+            //    - 整条 wrap 走一个 -c arg(ProcessSpec.Arguments 的 List 形式,自己 escaping 一次到位)
+            var escapedParentPath = (Environment.GetEnvironmentVariable("PATH") ?? "")
+                .Replace("\\", "\\\\")
+                .Replace("\"", "\\\"")
+                .Replace("`", "\\`")
+                .Replace("$", "\\$");
+            var bashArgs = string.IsNullOrEmpty(escapedParentPath)
+                ? command
+                : $"export PATH=\"$PATH:{escapedParentPath}\"; {command}";
             var spec = new ProcessSpec(
                 FileName: "bash",
-                Arguments: new[] { "-c", command },
+                Arguments: new[] { "-c", bashArgs },
                 WorkingDirectory: workingDir);
             ProcessResult result;
             try
@@ -160,121 +208,12 @@ namespace ClawCode.Agents.Tools
             }
 
             // (7) 输出截断 + 格式化
-            var (stdout, _) = TruncateStream(result.Stdout, "stdout");
-            var (stderr, _) = TruncateStream(result.Stderr, "stderr");
+            //    Phase 17:删掉本地 TruncateStream,改用 IOutputTruncator(行为兼容 —— 默认 50KB/2000 行/label)
+            var stdoutOpt = new OutputTruncatorOptions(MaxOutputBytes, MaxOutputLines, "stdout");
+            var stderrOpt = new OutputTruncatorOptions(MaxOutputBytes, MaxOutputLines, "stderr");
+            var (stdout, _) = _truncator.Truncate(result.Stdout, stdoutOpt);
+            var (stderr, _) = _truncator.Truncate(result.Stderr, stderrOpt);
             return FormatResult(command, workingDir, timeout, result, stdout, stderr);
-        }
-
-        // =====================================================================
-        // 输出截断:byte-then-line 双维度
-        //   1) 按字节截(UTF-8):硬上限,先保证不超过 maxBytes(防 context 撑爆)
-        //   2) 按行数截:软上限,在字节截后的内容上再按行数截(防 build log 几千行)
-        //   3) 任一维度被截 → 末尾加 footer,LLM 知道丢了数据
-        // =====================================================================
-        // 为什么先字节后行:
-        //   字节是"硬上限"(防 context 撑爆)
-        //   行数是"软上限"(让 LLM 看到关键错误)
-        // 一个 10000 行的 build log 可能只有 200KB,字节不超但行数爆 → 截到 2000 行
-        // 反过来 50MB 的 cat 单行文件,行数 1 但字节爆 → 截字节
-        // BMP 字符的 UTF-8 字节数查表:char 0-65535 → 1/2/3 字节
-        //   surrogate pair(0xD800-0xDFFF)单独处理成 4 字节(两个 surrogate 合一个 astral char)
-        //   替代每字符 Encoding.UTF8.GetByteCount(ch.ToString()) 的 50K 次 string 分配
-        //   静态 ctor 一次性算 64K 项,后续 O(1) 查表无分配
-        private static readonly int[] Utf8ByteCount = BuildUtf8ByteCount();
-        private static int[] BuildUtf8ByteCount()
-        {
-            var table = new int[65536];
-            for (var i = 0; i < 65536; i++)
-            {
-                // 0-0x7F:1 字节 ASCII
-                // 0x80-0x7FF:2 字节
-                // 0x800-0xFFFF:3 字节(surrogate 也按 3 算,真 astral char 走下面的 pair 分支)
-                table[i] = i < 0x80 ? 1 : i < 0x800 ? 2 : 3;
-            }
-            return table;
-        }
-
-        private static (string truncated, bool wasTruncated) TruncateStream(string content, string label)
-        {
-            if (string.IsNullOrEmpty(content))
-            {
-                return (content, false);
-            }
-            // 原始字节数 + 原始行数一次遍历算完,避免 Split + GetByteCount 两次 O(n) 分配
-            //   顺便:行数 = 1 + 出现的 \n 个数(空串也是 1 行),不用 Split 分配 string[]
-            var originalBytes = 0;
-            var originalLines = 1;
-            foreach (var ch in content)
-            {
-                originalBytes += Utf8ByteCount[ch];
-                if (ch == '\n') originalLines++;
-            }
-
-            // (a) 字节截断 —— 累加到 maxBytes 停,记录截断位置的 char index
-            //    截字节时不能切断 surrogate pair:遇 high surrogate 且下一字符会超 maxBytes → 提前停
-            var truncated = content;
-            if (originalBytes > MaxOutputBytes)
-            {
-                var currentBytes = 0;
-                var cutCharIndex = content.Length;
-                for (var i = 0; i < content.Length; i++)
-                {
-                    var ch = content[i];
-                    var chBytes = Utf8ByteCount[ch];
-                    // high surrogate (0xD800-0xDBFF) 配对 low surrogate (0xDC00-0xDFFF) 共 4 字节
-                    //   查表算 3+3=6 是错的,真值是 4 → 单独算
-                    if (char.IsHighSurrogate(ch) && i + 1 < content.Length && char.IsLowSurrogate(content[i + 1]))
-                    {
-                        chBytes = 4;
-                        // 下一字符跟着跳过(low surrogate 算进 pair)
-                    }
-                    if (currentBytes + chBytes > MaxOutputBytes)
-                    {
-                        cutCharIndex = i;
-                        break;
-                    }
-                    currentBytes += chBytes;
-                    if (chBytes == 4) i++;  // 跳过 low surrogate
-                }
-                truncated = content[..cutCharIndex];
-            }
-
-            // (b) 行数截断 —— 找到第 MaxOutputLines 个 \n 的位置,Substring 一次
-            //    不用 Split 分配 string[] + Join:直接定位行边界 Substring
-            if (originalLines > MaxOutputLines)
-            {
-                var linesSeen = 1;  // 已遇到的 \n 数 + 1 = 当前行号
-                for (var i = 0; i < truncated.Length; i++)
-                {
-                    if (truncated[i] == '\n')
-                    {
-                        linesSeen++;
-                        if (linesSeen == MaxOutputLines + 1)
-                        {
-                            // 第 MaxOutputLines 行的末尾(\n 位置)就是要截断的点
-                            //   保留 [0, i) 不含第 MaxOutputLines+1 行的内容
-                            truncated = truncated[..i];
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // (c) 算最终是否被截 —— 直接用长度比较,不重新算字节数/行数
-            var wasTruncated = truncated.Length < content.Length;
-            if (wasTruncated)
-            {
-                // 重新算 finalBytes/finalLines 只在要打印 footer 时做(已经截断的串通常较短)
-                var finalBytes = 0;
-                var finalLines = 1;
-                foreach (var ch in truncated)
-                {
-                    finalBytes += Utf8ByteCount[ch];
-                    if (ch == '\n') finalLines++;
-                }
-                truncated += $"\n[{label} truncated: showing {finalBytes} of {originalBytes} bytes, {finalLines}+ of {originalLines} lines]";
-            }
-            return (truncated, wasTruncated);
         }
 
         // 格式化"被拦"输出 —— 跟前缀风格对齐
@@ -298,6 +237,35 @@ namespace ClawCode.Agents.Tools
                 return true;
             }
             return false;
+        }
+
+        // 判断 absPath 是否在 workspace 内(用 WorkspacePathResolver 的归一化 + 平台感知比较)
+        //   - 平台感知:Windows/macOS 大小写不敏感,Linux 大小写敏感
+        //     (不直接用 resolver.ResolveFilePath —— 它在 strict 模式下越界会抛,而我们这里只想"问"一下)
+        //   - 末尾 separator 跟 _paths.WorkspaceRoot 形式一致(都补了 trailing separator)
+        private bool IsPathInsideWorkspace(string absPath)
+        {
+            try
+            {
+                var normalized = Path.GetFullPath(absPath);
+                // 跟 WorkspacePathResolver.ToResult 同样的归一化(目录补 trailing /)
+                if (Directory.Exists(normalized))
+                {
+                    if (!normalized.EndsWith(Path.DirectorySeparatorChar))
+                    {
+                        normalized += Path.DirectorySeparatorChar;
+                    }
+                }
+                var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                return normalized.StartsWith(_paths.WorkspaceRoot, comparison);
+            }
+            catch
+            {
+                // 路径非法(空、含 \0 等)→ 视为"不在 workspace 内",跳过 ignore 检查(不影响主流程)
+                return true;
+            }
         }
 
         // 格式化"跑完"输出
