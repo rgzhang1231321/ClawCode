@@ -190,7 +190,8 @@ namespace ClawCode.TUI.Rendering
                                     if (hadReasoning)
                                         AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
                                 }
-                                AnsiConsole.MarkupLine($"[{color}][[工具结果]] {Markup.Escape(r.ToolName)} => {Markup.Escape(r.ResultText)} (成功={r.IsSuccess})[/]");
+                                //工具调用结果暂时不显示到UI上面
+                                //AnsiConsole.MarkupLine($"[{color}][[工具结果]] {Markup.Escape(r.ToolName)} => {Markup.Escape(r.ResultText)} (成功={r.IsSuccess})[/]");
                             }
                             break;
 
