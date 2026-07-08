@@ -1,5 +1,4 @@
-﻿using Google.Protobuf;
-using ClawCode.Core.Interfaces;
+﻿using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
 using Microsoft.Extensions.AI;
 using Spectre.Console;
@@ -134,6 +133,7 @@ namespace ClawCode.TUI.Rendering
             var reasoning = new StringBuilder();
             var inTok = 0;
             var outTok = 0;
+            var total_token=0;
             var hadReasoning = false;
             var hadUsage = false;
             var contentStarted = false;
@@ -158,11 +158,12 @@ namespace ClawCode.TUI.Rendering
                                     if (hadReasoning)
                                         AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
                                 }
-                                // 用 Markup 不用 Write —— LLM 输出里常见 { / } 字符(JSON 示例 / 代码片段),
-                                // AnsiConsole.Write(string) 在新版 Spectre 里走 IFormattable 路径,会把 {0} 当占位符解析,
-                                // 一旦 LLM 输出形如 "the { key: value }" 之类就抛 FormatException("Expected an ASCII digit")
-                                // Markup 只把 [...] 当颜色/样式标签解析,{ / } 是字面量 —— 安全
-                                AnsiConsole.Write(new Markup(t.Content));
+                                // Markup.Escape 转义 [ / ] —— LLM 流式输出里常见 [TaskBatch: ...] / [Subagent N/M: ...] 之类方括号文本
+                                //   (TaskBatch / Task 工具的 digest 头用方括号),不转义 Spectre 会把 [...] 当颜色/样式标签解析,
+                                //   抛 "Could not find color or style ''"
+                                // 用 Markup 不用 Write —— AnsiConsole.Write(string) 走 IFormattable 路径会把 {0} 当占位符解析,
+                                //   LLM 输出 "the { key: value }" 之类会抛 FormatException("Expected an ASCII digit")
+                                AnsiConsole.Write(new Markup(Markup.Escape(t.Content)));
                             }
                             break;
 
@@ -196,6 +197,7 @@ namespace ClawCode.TUI.Rendering
                         case AgentStreamChunk.Usage u:
                             inTok = u.InputTokens;
                             outTok = u.OutputTokens;
+                            total_token=u.total_tokens;
                             hadUsage = true;
                             break;
 

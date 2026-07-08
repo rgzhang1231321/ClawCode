@@ -167,6 +167,10 @@ namespace ClawCode.TUI
             //   includeDetailedErrors 走主配置开关(跟主 agent 一致,默认 false)
             var subagentFactory = new SubagentFactory(chatClient, trace, includeDetailedErrors);
             allTools.Add(TaskTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
+            // Phase 18.x:TaskBatch 工具(并发批量派发只读子 agent)
+            //   复用同一个 subagentFactory(共享 chatClient + trace),不 new 第二个
+            //   跟 TaskTool 共用 ReadOnlyToolSet(子 agent 工具白名单),区别只是并发跑 + 给每个传唯一 Name
+            allTools.Add(TaskBatchTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
 
             // ============== 6.5 加载 MCP 工具(启动期一次性) ==============
             // McpServers 是 Dictionary<string, McpServerConfig>,key 是 server 名字

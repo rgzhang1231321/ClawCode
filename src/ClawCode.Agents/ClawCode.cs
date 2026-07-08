@@ -303,7 +303,8 @@ namespace ClawCode.Agents
                                 var details = usage.Details;
                                 var inTok = (int)(details?.InputTokenCount ?? 0);
                                 var outTok = (int)(details?.OutputTokenCount ?? 0);
-                                yield return new AgentStreamChunk.Usage(inTok, outTok);
+                                var totalTok = (int)(details?.TotalTokenCount ?? 0);
+                                yield return new AgentStreamChunk.Usage(inTok, outTok, totalTok);
                                 break;
                         }
                     }

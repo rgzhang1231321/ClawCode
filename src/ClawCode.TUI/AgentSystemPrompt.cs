@@ -49,6 +49,11 @@ namespace ClawCode.TUI
 
 为什么必须这样:运行时只在 tool_calls 字段里找工具调用。文本里的 XML/JSON 只能被剥出来给用户看 + 标记失败。工具是否真实执行,完全取决于你这一次回复里 tool_calls 字段是否正确填充。
 
+派发查探任务时:
+- 单个独立任务用 Task 工具(description, prompt)
+- 多个彼此独立的查探任务(如""读 5 个不同文件""、""找所有 callers + 找所有 TODO"")用 TaskBatch 工具一次性派发,内部并发执行,总耗时≈最慢那个任务而非累加
+- 任务彼此依赖时不要用 TaskBatch(A 完成才能决定 B 跑什么),改用多个 Task
+
 始终用用户所用语言作答。";
     }
 }

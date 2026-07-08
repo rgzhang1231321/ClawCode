@@ -27,7 +27,7 @@ namespace ClawCode.Core.Models
         /// Token 用量增量或汇总(取决于 provider,MAF 每帧可能带累加值也可能带增量)。
         /// 渲染层实时显示 in/out token,会话累计由渲染层自己维护。
         /// </summary>
-        public sealed record Usage(int InputTokens, int OutputTokens) : AgentStreamChunk;
+        public sealed record Usage(int InputTokens, int OutputTokens,int total_tokens) : AgentStreamChunk;
         /// <summary>
         /// 决定调用某个工具，等待执行结果
         /// </summary>

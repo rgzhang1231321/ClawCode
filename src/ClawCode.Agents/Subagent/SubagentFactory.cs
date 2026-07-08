@@ -150,7 +150,7 @@ namespace ClawCode.Agents.Subagent
             var agentOptions = new ChatClientAgentOptions
             {
                 Id = null,                                  // 不强制固定 id(每次新实例)
-                Name = "Subagent",                          // 固定名,trace 面板能识别
+                Name = config.Name ?? "Subagent",           // 默认 "Subagent";TaskBatch 传 "Subagent-N/M" 以便 trace 区分
                 Description = "Isolated read-only subagent for delegated investigation.",
 
                 ChatOptions = chatOptions,
@@ -215,6 +215,7 @@ namespace ClawCode.Agents.Subagent
     /// <param name="Workspace">WorkspaceContext,空 = 默认(无 owner / project / tags)。</param>
     /// <param name="MaxIterations">工具调用轮数上限,默认 8。&lt;=0 用 SubagentFactory.DefaultMaxIterations。</param>
     /// <param name="Timeout">单次 RunAsync 总超时,默认 60s。null = 不超时(等 MAF 内部流结束)。</param>
+    /// <param name="Name">子 agent 名字(用于 trace 事件标识)。null = "Subagent"。TaskBatch 派多个并发子 agent 时传 "Subagent-N/M" 以便区分。</param>
     public sealed record SubagentConfig(
         string WorkspaceRoot,
         IFrameworkApprovalCallback? Approval = null,
@@ -224,7 +225,8 @@ namespace ClawCode.Agents.Subagent
         AgentIdentity? Identity = null,
         WorkspaceContext? Workspace = null,
         int MaxIterations = SubagentFactory.DefaultMaxIterations,
-        TimeSpan? Timeout = null)
+        TimeSpan? Timeout = null,
+        string? Name = null)
     {
         public static TimeSpan DefaultTimeout { get; } = TimeSpan.FromSeconds(60);
     }
@@ -296,7 +298,7 @@ namespace ClawCode.Agents.Subagent
                 // trace:启动
                 if (_trace is not null)
                 {
-                    await _trace.PublishAsync(new ToolInvoking("Subagent", $"prompt_len={prompt.Length}"), ct).ConfigureAwait(false);
+                    await _trace.PublishAsync(new ToolInvoking(_config.Name ?? "Subagent", $"prompt_len={prompt.Length}"), ct).ConfigureAwait(false);
                 }
 
                 // 跑主循环
@@ -333,7 +335,7 @@ namespace ClawCode.Agents.Subagent
                 // trace:完成
                 if (_trace is not null)
                 {
-                    await _trace.PublishAsync(new ToolCompleted("Subagent", false, sw.ElapsedMilliseconds), ct).ConfigureAwait(false);
+                    await _trace.PublishAsync(new ToolCompleted(_config.Name ?? "Subagent", false, sw.ElapsedMilliseconds), ct).ConfigureAwait(false);
                 }
 
                 return new SubagentResult(
@@ -374,7 +376,7 @@ namespace ClawCode.Agents.Subagent
                 {
                     try
                     {
-                        await _trace.PublishAsync(new ToolCompleted("Subagent", true, sw.ElapsedMilliseconds), CancellationToken.None).ConfigureAwait(false);
+                        await _trace.PublishAsync(new ToolCompleted(_config.Name ?? "Subagent", true, sw.ElapsedMilliseconds), CancellationToken.None).ConfigureAwait(false);
                     }
                     catch { /* trace 失败吞掉 */ }
                 }
