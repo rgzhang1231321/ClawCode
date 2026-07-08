@@ -285,7 +285,7 @@ namespace ClawCode.Agents
             //   - 第二个参数 usageSource:reducer 读主聊天捕获的 LastTotalTokens 判断要不要压
             return new InMemoryChatHistoryProvider(new InMemoryChatHistoryProviderOptions
             {
-                ChatReducer = new LlmSummaryChatReducer(usageCapturer, usageCapturer, keepLastN: 8, maxTokens: maxTokens),
+                ChatReducer = new LlmSummaryChatReducer(usageCapturer, usageCapturer, keepLastN: 10, maxTokens: maxTokens),
                 ReducerTriggerEvent = InMemoryChatHistoryProviderOptions.ChatReducerTriggerEvent.BeforeMessagesRetrieval,
             });
         }
