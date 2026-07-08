@@ -35,7 +35,7 @@ namespace ClawCode.Agents.Tools
     /// 优先级(在 Evaluate 里实现,这里只负责编译和匹配):
     ///   1) deny 规则匹配 → Deny
     ///   2) allow 规则匹配 → Allow
-    ///   3) allow 列表非空但没匹配 → Deny(安全兜底)
+    ///   3) allow 列表非空但没匹配 -> Ask(让用户审批,只有 deny 才静默拒绝)
     ///   4) allow 列表空 → Ask
     ///
     /// 历史:**Phase 6 时单 * = `.*`(任意字符含 /)**,Phase X 改成 glob 标准语义
@@ -182,7 +182,7 @@ namespace ClawCode.Agents.Tools
             //    - 通配规则被 workspace 约束跳过 → Ask(让用户审批,工具走 RequestApprovalAsync)
             //      用户意图:Allow=[Bash(*)] 是"工作目录内任意",workspace 外的命令应该走审批而非硬拦
             //                Deny=[Bash(*)] 是"工作目录内全禁",workspace 外的命令也走审批(漏过去问用户)
-            //    - allow 列表非空 + 没匹配 → Deny(白名单兜底,未知命令不放过)
+            //    - allow 列表非空 + 没匹配 -> Ask(让用户审批,只有 deny 才静默拒绝)
             //    - allow 列表空(纯 deny 模式)→ Ask(让用户决定)
             if (foundAllow)
             {
@@ -205,7 +205,7 @@ namespace ClawCode.Agents.Tools
             }
             if (hasAllowRules)
             {
-                return CommandDecision.Deny("no allow rule matches; allow-list is restrictive");
+                return CommandDecision.Ask("not in allow-list; command requires approval");
             }
             return CommandDecision.Ask("no allow rules defined; command requires explicit approval");
         }

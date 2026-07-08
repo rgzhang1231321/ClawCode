@@ -48,6 +48,7 @@ Phase 11-15 全部收尾。ClawCode 作为 C 端 CLI 开发工具的核心路径
 - 真做 Gateway 时从 Phase 12 占位启(如果有的话)
 - ✅ Glob/Grep 扫 `bin/obj` 的问题（Phase 16 已修）
 - ✅ git-bash PATH 覆盖问题（Phase 16 已修）
+- ⚠️ **Subagent 泄漏 XML 兜底校验**(触发条件后再做,不预防性优化)-- 子 agent 走 `SubagentHandle.RunAsync` 直接调 MAF `RunAsync`,不经 `ClawCode.SendAsync`,无 `LeakedToolCallParser` 兜底。子 agent LLM 泄漏 `<invoke>` 到 text 时,MAF 当普通文本返回,Digest 可能含幻觉内容(没真调工具但假装调了)。主 agent 的 `MaxAttempts=2` retry 是主防线,子 agent 静默失败是次要风险。**触发条件**(任一满足再做):① 实测子 agent 泄漏率 > 15%;② 子 agent 任务变 critical(写操作/决策性摘要);③ 用户反馈主 agent 频繁基于错的 Digest 做出错误决策。**方案**(5 行校验,非 retry):在 `SubagentHandle.RunAsync` 的 `ExtractText` 之后加 `digest.Contains("<invoke", StringComparison.Ordinal) || digest.Contains("<function_call", StringComparison.Ordinal)` 检测,命中则返 `Success=false` + 占位 Digest("[Subagent output contains leaked native XML. Task may not have been completed correctly.]"),让主 agent 决定重派还是换方案。
 
 ---
 
@@ -555,3 +556,8 @@ ChatDisplay 去掉 `sealed` + 关键渲染方法改 `virtual`，派生 TestChatD
 
 新增 ChatLoopE2ETests（6 条端到端场景）：多工具串联（Read+Glob+Grep）/ 审批流 OutsideWorkspace 拒绝 / Subagent 链（主 Task 嵌套 Read）/ 流式 Cancellation 干净退出 / Leaked ToolCall 兜底 / Session 持久化 round-trip。用 FakeChatClient + 真实 AgentFactory 跑 ChatLoop.RunAsync 完整流程，断言渲染层（CapturedChunks）+ 事件流顺序（FakeFrameworkTrace.Published）+ Agent 副作用（FakeChatClient.Calls）。
 - 441 tests / 0 fail（1 skip, 总 442）
+
+## Phase 23 - 权限策略兜底语义修正（✅）
+
+ConfigurablePermissionPolicy.Evaluate 兜底分支从 `Deny("no allow rule matches; allow-list is restrictive")` 改成 `Ask("not in allow-list; command requires approval")`。新语义:只有显式 deny 命中才静默拒绝,allow 列表未配/未命中的工具调用一律走 TuiApprovalCallback 审批面板,用户同意即继续。修正前的"白名单兜底 Deny"导致用户只配 Bash(*)/PowerShell(*) 时 WriteFile/EditFile 等工具被硬拦,无法走审批。测试 22 个断言 Deny→Ask + 4 个方法名同步 + 14 处注释更新。
+- 595 tests / 0 fail（1 skip, 总 596）

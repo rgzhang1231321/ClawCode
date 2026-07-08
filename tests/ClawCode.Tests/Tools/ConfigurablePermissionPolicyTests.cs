@@ -1,4 +1,4 @@
-using ClawCode.Agents.Tools;
+﻿using ClawCode.Agents.Tools;
 using System;
 using System.Collections.Generic;
 
@@ -8,7 +8,7 @@ namespace ClawCode.Tests.Tools
     /// ConfigurablePermissionPolicy 测试 —— 覆盖 9 个核心场景:
     /// 1) 精确匹配  2) 单 * 单段(不含 /)  3) ** 多段(含 /)
     /// 4) **/ 路径前缀  5) ? 单字符  6) toolName 大小写不敏感
-    /// 7) deny 优先于 allow  8) allow 非空但未命中 → Deny  9) allow 空(纯 deny)未命中 → Ask
+    /// 7) Ask 优先于 allow  8) allow 非空但未命中 → Ask  9) allow 空(纯 Ask)未命中 → Ask
     ///
     /// 还包括 breaking change 验证:`Bash(rm -rf *)` 不再匹配 `rm -rf /tmp/x`
     /// </summary>
@@ -27,8 +27,8 @@ namespace ClawCode.Tests.Tools
                 denyRules: Array.Empty<string>());
 
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git status").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "git status -s").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "gitstatus").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "git status -s").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "gitstatus").Verdict);
         }
 
         [Fact]
@@ -41,11 +41,11 @@ namespace ClawCode.Tests.Tools
                 denyRules: Array.Empty<string>());
 
             // "git" 不匹配 "git "(pattern 有空格,内容没空格)→ Deny(白名单兜底)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "git").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "git").Verdict);
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git status").Verdict);
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git push origin main").Verdict);
             // 含 / 的命令不命中([(^/.*)] 不能跨 /)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "git foo/bar").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "git foo/bar").Verdict);
         }
 
         [Fact]
@@ -73,7 +73,7 @@ namespace ClawCode.Tests.Tools
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "src/test.cs").Verdict);
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "src/sub/test.cs").Verdict);
             // test2.cs 不命中(文件名必须正好 test.cs)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "src/test2.cs").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "src/test2.cs").Verdict);
         }
 
         [Fact]
@@ -85,8 +85,8 @@ namespace ClawCode.Tests.Tools
                 denyRules: Array.Empty<string>());
 
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "Program.cs").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "src/Program.cs").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "Program.txt").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "src/Program.cs").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "Program.txt").Verdict);
         }
 
         [Fact]
@@ -102,7 +102,7 @@ namespace ClawCode.Tests.Tools
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "src/sub/Program.cs").Verdict);
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "src/a/b/c.cs").Verdict);
             // 根目录下的 .cs 不命中(必须在 src/ 下)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "Program.cs").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "Program.cs").Verdict);
         }
 
         [Fact]
@@ -115,7 +115,7 @@ namespace ClawCode.Tests.Tools
                 denyRules: Array.Empty<string>());
 
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git checkout abcdef").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "git checkout abcXYZdef").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "git checkout abcXYZdef").Verdict);
         }
 
         // =====================================================================
@@ -136,14 +136,14 @@ namespace ClawCode.Tests.Tools
         }
 
         [Fact]
-        public void 工具名不匹配_视为未命中allow列表_Deny()
+        public void 工具名不匹配_视为未命中allow列表_Ask()
         {
             // 规则只配 Bash,但调 PowerShell → 未命中 → Deny(allow 列表非空兜底)
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Bash(git status)" },
                 denyRules: Array.Empty<string>());
 
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("PowerShell", "git status").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("PowerShell", "git status").Verdict);
         }
 
         // =====================================================================
@@ -163,21 +163,21 @@ namespace ClawCode.Tests.Tools
         }
 
         [Fact]
-        public void allow非空但无命中_Deny_白名单兜底()
+        public void allow非空但无命中_Ask_白名单兜底()
         {
-            // allow "Bash(git *)" 但调 "rm -rf x" → 没命中 → Deny(不放未知命令)
+            // allow "Bash(git *)" 但调 "rm -rf x" → 没命中 → Ask(不放未知命令)
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Bash(git *)" },
                 denyRules: Array.Empty<string>());
 
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "rm -rf x").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "rm -rf x").Verdict);
         }
 
         [Fact]
         public void allow为空_无命中_Ask_交给用户决定()
         {
             // 纯 deny 模式:没 allow 列表,没命中 deny → Ask(让用户决定)
-            //   这跟 allow 列表非空未命中的 Deny 是关键差异
+            //   新行为:allow 列表非空未命中 和 allow 空未命中 都走 Ask(让用户审批)
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: Array.Empty<string>(),
                 denyRules: new[] { "Bash(rm -rf **)" });
@@ -203,8 +203,8 @@ namespace ClawCode.Tests.Tools
             // 单段(无 /)依然匹配 —— 行为未变
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "rm -rf foo").Verdict);
             // 含 / 的路径 —— Phase X 起不再匹配(breaking change)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "rm -rf /tmp/x").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "rm -rf ./build").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "rm -rf /tmp/x").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "rm -rf ./build").Verdict);
         }
 
         [Fact]
@@ -247,8 +247,8 @@ namespace ClawCode.Tests.Tools
 
             // Write 工具命中 allow
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "Program.cs").Verdict);
-            // Edit 工具没命中任何 allow 规则 → Deny(白名单兜底)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Edit", "Program.cs").Verdict);
+            // Edit 工具没命中任何 allow 规则 → Ask(白名单兜底)
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Edit", "Program.cs").Verdict);
         }
 
         // =====================================================================
@@ -282,7 +282,7 @@ namespace ClawCode.Tests.Tools
         }
 
         [Fact]
-        public void 白名单未命中_Deny_原因说明()
+        public void 白名单未命中_Ask_原因说明()
         {
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Bash(git *)" },
@@ -290,8 +290,8 @@ namespace ClawCode.Tests.Tools
 
             var decision = policy.Evaluate("Bash", "rm -rf x");
 
-            Assert.Equal(CommandVerdict.Deny, decision.Verdict);
-            Assert.Contains("no allow rule matches", decision.Reason ?? "");
+            Assert.Equal(CommandVerdict.Ask, decision.Verdict);
+            Assert.Contains("not in allow-list", decision.Reason ?? "");
         }
 
         // =====================================================================
@@ -402,7 +402,7 @@ namespace ClawCode.Tests.Tools
         {
             // Write(*.cs) 是单段通配(Phase X 起的 * 语义),不匹配带 / 的路径
             //   workspace 内 .cs → Allow
-            //   workspace 内 .txt → Deny(规则不匹配,allow 非空兜底)
+            //   workspace 内 .txt → Ask(规则不匹配,allow 非空兜底)
             //   workspace 外 .cs(带 /)→ Deny 兜底(规则本身就不匹配,不是 workspace skip)
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Write(*.cs)" },
@@ -410,9 +410,9 @@ namespace ClawCode.Tests.Tools
                 workspaceRoot: @"D:\project");
 
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "Program.cs").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "Program.txt").Verdict);
-            // 单段 * 不匹配带 / 路径 → Deny 兜底(不是 workspace skip)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", @"/etc/x.cs").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "Program.txt").Verdict);
+            // 单段 * 不匹配带 / 路径 → Ask 兜底(不是 workspace skip)
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", @"/etc/x.cs").Verdict);
         }
 
         [Fact]
@@ -524,14 +524,14 @@ namespace ClawCode.Tests.Tools
             //     - Write(/tmp/x) 字面精确 → 命中 Allow
             //   LLM 写 /etc/passwd:
             //     - Write(*) 跳过
-            //     - Write(/tmp/x) 不匹配 → 没命中 → Deny(白名单兜底)
+            //     - Write(/tmp/x) 不匹配 → 没命中 → Ask(白名单兜底)
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Write(*)", "Write(/tmp/x)" },
                 denyRules: Array.Empty<string>(),
                 workspaceRoot: @"D:\project");
 
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "/tmp/x").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "/etc/passwd").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "/etc/passwd").Verdict);
         }
 
         [Fact]
@@ -638,8 +638,8 @@ namespace ClawCode.Tests.Tools
             // 单段参数:git status、git push origin main
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git status").Verdict);
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git push origin main").Verdict);
-            // 含 / 的命令(单段 * 不匹配)→ Deny
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "git checkout src/feature").Verdict);
+            // 含 / 的命令(单段 * 不匹配)→ Ask
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "git checkout src/feature").Verdict);
         }
 
         [Fact]
@@ -654,8 +654,8 @@ namespace ClawCode.Tests.Tools
 
             // Write(*) 只匹配单段路径
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Write", "foo.cs").Verdict);
-            // Write(*) 不匹配 src/foo.cs(带 /)→ Deny
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Write", "src/foo.cs").Verdict);
+            // Write(*) 不匹配 src/foo.cs(带 /)→ Ask
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Write", "src/foo.cs").Verdict);
         }
 
         // =====================================================================
@@ -874,19 +874,19 @@ namespace ClawCode.Tests.Tools
         }
 
         [Fact]
-        public void Y4_规则不匹配_不是skip_走allow兜底Deny()
+        public void Y4_规则不匹配_不是skip_走allow兜底Ask()
         {
             // 关键回归:Y4 改的只是"被 workspace skip"的 fallback
-            //   真正的"规则不匹配"(没有 skip 触发)→ 仍走 allow 非空 Deny 兜底
-            // 例:Allow=[Bash(git status)] + 命令 "ls" → 规则不匹配,无 skip → Deny
+            //   真正的"规则不匹配"(没有 skip 触发)→ 仍走 allow 非空 Ask 兜底
+            // 例:Allow=[Bash(git status)] + 命令 "ls" → 规则不匹配,无 skip → Ask
             //   跟 Allow=[Bash(*)] + "cat /etc/x" 是不同情况(后者是 skip → Ask)
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Bash(git status)" },
                 denyRules: Array.Empty<string>(),
                 workspaceRoot: @"D:\project");
 
-            // workspace 内但不匹配规则 → Deny 兜底
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "ls").Verdict);
+            // workspace 内但不匹配规则 → Ask 兜底
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "ls").Verdict);
             // workspace 内精确匹配 → Allow
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git status").Verdict);
         }
@@ -905,19 +905,19 @@ namespace ClawCode.Tests.Tools
         }
 
         [Fact]
-        public void Y4_Allow精准_workspace外_不skip_走Deny兜底()
+        public void Y4_Allow精准_workspace外_不skip_走Ask兜底()
         {
             // 关键边界:精准 allow 规则(Bash(git status))的 NeedsWorkspaceConstraint=false
-            //   → Y2 不 skip → 规则不匹配 → 走 allow 非空 Deny 兜底
+            //   → Y2 不 skip → 规则不匹配 → 走 allow 非空 Ask 兜底
             //   跟通配规则(Bash(**))的"被 skip → Ask" 是两种不同行为
             var policy = new ConfigurablePermissionPolicy(
                 allowRules: new[] { "Bash(git status)" },
                 denyRules: Array.Empty<string>(),
                 workspaceRoot: @"D:\project");
 
-            // 任何非 "git status" 的命令都 Deny 兜底(不被 skip)
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "ls").Verdict);
-            Assert.Equal(CommandVerdict.Deny, policy.Evaluate("Bash", "cat /etc/passwd").Verdict);
+            // 任何非 "git status" 的命令都 Ask 兜底(不被 skip)
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "ls").Verdict);
+            Assert.Equal(CommandVerdict.Ask, policy.Evaluate("Bash", "cat /etc/passwd").Verdict);
             Assert.Equal(CommandVerdict.Allow, policy.Evaluate("Bash", "git status").Verdict);
         }
     }
