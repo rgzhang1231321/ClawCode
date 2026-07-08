@@ -1,8 +1,12 @@
+using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
 using ClawCode.Core.Memory;
 using ClawCode.Agents;
+using ClawCode.Agents.Memory;
 using ClawCode.Tests.TestHelpers;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using System.Reflection;
 
 namespace ClawCode.Tests.Agents
 {
@@ -410,6 +414,83 @@ namespace ClawCode.Tests.Agents
 
             await using var agent = factory.Create(config);
             Assert.NotNull(agent);
+        }
+
+        // ============== Phase 22:maxTokens 装配透传 ==============
+
+        [Fact]
+        public async Task Create_SummarizationLlm_传MaxTokens_Reducer持有MaxTokens()
+        {
+            // Phase 22 装配契约:Llm 档 + maxTokens=30000 透传到 LlmSummaryChatReducer._maxTokens
+            //   用反射穿透 ClawCode._innerAgent(private) → ChatClientAgent.ChatHistoryProvider(public)
+            //   → InMemoryChatHistoryProvider.ChatReducer(public) → LlmSummaryChatReducer
+            //   验证 reducer 是 LlmSummaryChatReducer 且 _maxTokens=30000(走 token 触发分支)
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "hi")
+                },
+            };
+            var factory = new AgentFactory(chat, new FakeFrameworkTrace(), new FakeApprovalCallback());
+            var config = new AgentConfig { Id = AgentId.New(), Name = "llm-maxtokens-test" };
+
+            await using var agent = factory.Create(config, memoryStore: null, summarization: SummarizationMode.Llm, maxTokens: 30000);
+            var reducer = ExtractLlmSummaryReducer(agent);
+            Assert.NotNull(reducer);
+            var maxTokensField = typeof(LlmSummaryChatReducer)
+                .GetField("_maxTokens", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(maxTokensField);
+            var maxTokensValue = (int?)maxTokensField!.GetValue(reducer);
+            Assert.Equal(30000, maxTokensValue);
+        }
+
+        [Fact]
+        public async Task Create_SummarizationLlm_不传MaxTokens_ReducerMaxTokens为null()
+        {
+            // Phase 22 装配契约:Llm 档 + maxTokens=null 时,reducer 的 _maxTokens=null
+            //   走原 keepLastN 消息数触发逻辑(消息数 > keepLastN+1 才压缩)
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "hi")
+                },
+            };
+            var factory = new AgentFactory(chat, new FakeFrameworkTrace(), new FakeApprovalCallback());
+            var config = new AgentConfig { Id = AgentId.New(), Name = "llm-null-maxtokens-test" };
+
+            await using var agent = factory.Create(config, memoryStore: null, summarization: SummarizationMode.Llm, maxTokens: null);
+            var reducer = ExtractLlmSummaryReducer(agent);
+            Assert.NotNull(reducer);
+            var maxTokensField = typeof(LlmSummaryChatReducer)
+                .GetField("_maxTokens", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(maxTokensField);
+            var maxTokensValue = (int?)maxTokensField!.GetValue(reducer);
+            Assert.Null(maxTokensValue);
+        }
+
+        // Phase 22 测试辅助:从 IClawAgent(ClawCode)反射拿内部 LlmSummaryChatReducer
+        //   路径:ClawCode._innerAgent(private) → ChatClientAgent.ChatHistoryProvider(public)
+        //        → InMemoryChatHistoryProvider.ChatReducer(public) → LlmSummaryChatReducer
+        //   用反射而不是给 ClawCode 加 InternalsVisibleTo 暴露字段
+        //   (生产代码不为测试让步;反射测试拿私有字段是常规做法,MAF 类型字段全 public 后两步无需反射)
+        //   注:用 agent.GetType() 而不是 typeof(ClawCode) —— 后者会跟命名空间 ClawCode 冲突
+        //   (CS0118:ClawCode 是命名空间,但此处被当做类型)
+        private static LlmSummaryChatReducer? ExtractLlmSummaryReducer(IClawAgent agent)
+        {
+            // Step 1: ClawCode._innerAgent(private field) —— 拿到 ChatClientAgent 实例
+            var innerAgentField = agent.GetType()
+                .GetField("_innerAgent", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(innerAgentField);
+            var innerAgent = innerAgentField!.GetValue(agent);
+            if (innerAgent is not ChatClientAgent chatClientAgent) return null;
+
+            // Step 2: ChatClientAgent.ChatHistoryProvider(public property) —— 拿到 InMemoryChatHistoryProvider
+            if (chatClientAgent.ChatHistoryProvider is not InMemoryChatHistoryProvider inMemoryProvider) return null;
+
+            // Step 3: InMemoryChatHistoryProvider.ChatReducer(public property) —— 拿到 LlmSummaryChatReducer
+            return inMemoryProvider.ChatReducer as LlmSummaryChatReducer;
         }
     }
 }

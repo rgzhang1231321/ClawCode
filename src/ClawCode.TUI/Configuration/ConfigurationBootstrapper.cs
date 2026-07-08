@@ -53,6 +53,13 @@ namespace ClawCode.TUI.Configuration
             {
                 appConfig = appConfig with { Summarization = summarizationValue.Trim() };
             }
+            // Phase 22:MaxToken_Compact 是顶层可空 int 字段,null = 不启用 token 触发(走 keepLastN),
+            //   非 null = 启用 token 触发。appsettings.json 不配走 record 默认 30000
+            var maxTokenCompactValue = configRoot.GetValue<int?>("MaxToken_Compact");
+            if (maxTokenCompactValue.HasValue)
+            {
+                appConfig = appConfig with { MaxToken_Compact = maxTokenCompactValue.Value };
+            }
             return appConfig;
         }
 
@@ -116,6 +123,9 @@ namespace ClawCode.TUI.Configuration
                     //   "truncate" = 限 40 条,丢最老的(默认,轻量,无 LLM 开销)
                     //   "llm"      = 调 LLM 压成摘要 + 保留最后 6 条(长会话保语义,有 LLM 调用成本)
                     Summarization = "truncate",
+                    // Phase 22:Llm 档按 token 触发压缩的阈值(非系统消息 token 数 > 该值时触发)
+                    //   30000 ≈ 大多数 LLM context window 128k 的 ~23%,留 4-5 倍空间给 system prompt + 工具结果
+                    MaxToken_Compact = 30000,
                     McpServers = new Dictionary<string, McpServerConfig>()
                 };
 

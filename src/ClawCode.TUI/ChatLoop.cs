@@ -50,6 +50,9 @@ namespace ClawCode.TUI
         // Phase 20:会话压缩模式(从 Program.cs 透传到 AgentFactory.Create)
         //   ClawCode 构造存一份,CompactAsync 用它给用户报告 strategy 名
         private readonly SummarizationMode _summarization;
+        // Phase 22:MaxToken_Compact 从 Program.cs 透传到 AgentFactory.Create
+        //   仅对 Llm 档生效 —— null 走 keepLastN 消息数触发,非 null 按 token 触发
+        private readonly int? _maxTokenCompact;
 
         // ---- 运行期状态(InitializeAgent / DisposeAsync 管理) ----
         private IClawAgent? _agent;                 // 延迟创建,InitializeAgent 里赋值
@@ -73,7 +76,7 @@ namespace ClawCode.TUI
         //   后续如果嫌频繁/不频繁,可挪到 ToolsConfig 暴露给用户调
         private const int CheckpointInterval = 10;
 
-        public ChatLoop(AgentFactory factory, ChatDisplay display, TracePanel tracePanel, IFrameworkTrace trace, AgentConfig config, ToolsConfig toolsConfig, SessionStore sessionStore, WelcomeInfo welcome, IMemoryStore? memory = null, DecisionLogStore? checkpointStore = null, SummarizationMode summarization = SummarizationMode.Truncate)
+        public ChatLoop(AgentFactory factory, ChatDisplay display, TracePanel tracePanel, IFrameworkTrace trace, AgentConfig config, ToolsConfig toolsConfig, SessionStore sessionStore, WelcomeInfo welcome, IMemoryStore? memory = null, DecisionLogStore? checkpointStore = null, SummarizationMode summarization = SummarizationMode.Truncate, int? maxTokenCompact = null)
         {
             _factory = factory;
             _display = display;
@@ -86,6 +89,7 @@ namespace ClawCode.TUI
             _memory = memory;
             _checkpointStore = checkpointStore;
             _summarization = summarization;
+            _maxTokenCompact = maxTokenCompact;
         }
         public async Task RunAsync(CancellationToken ct = default)
         {
@@ -827,7 +831,8 @@ namespace ClawCode.TUI
             //   _memory=null 时新重载走"无 memory"分支,行为与 Phase 14 一致
             // Phase 20:多了一个 summarization 参数,从 Program.cs 透传到 AgentFactory
             //   AgentFactory.Create(config, memory, summarization) 重载
-            _agent = _factory.Create(_config, _memory, _summarization);
+            // Phase 22:maxTokenCompact 透传给 Llm 档 reducer(非 null 时按 token 触发,null 走原 keepLastN)
+            _agent = _factory.Create(_config, _memory, _summarization, _maxTokenCompact);
             StartTracePump();
         }
 

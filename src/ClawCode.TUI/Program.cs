@@ -236,6 +236,10 @@ namespace ClawCode.TUI
             // Phase 20:把 AppConfig.Summarization 字符串("off"/"truncate"/"llm")转成枚举
             //   解析失败(空 / 拼错)→ 降级到 Truncate(最稳,无 LLM 开销)
             var summarization = ParseSummarization(appConfig.Summarization);
+            // Phase 22:MaxToken_Compact 从 AppConfig 透传给 AgentFactory
+            //   null = 不启用 token 触发,Llm 档走原 keepLastN 逻辑
+            //   非 null = 启用 token 触发(非系统消息 token 数 > 该值时压缩)
+            var maxTokenCompact = appConfig.MaxToken_Compact;
 
             // Phase 15:不再在 Program.cs 直接调 SystemPromptBuilder.Build 拼 system instruction
             //   AgentConfig.SystemInstruction 改成"base prompt" (AgentSystemPrompt.Default)
@@ -279,7 +283,7 @@ namespace ClawCode.TUI
             //   默认 ~/.clawcode/checkpoints/,每个 checkpoint 一个 markdown 文件
             //   跟 SessionStore/MemoryStore 同源(都在 configDir 下),逻辑边界清晰
             var checkpointStore = new DecisionLogStore(Path.Combine(configDir, "checkpoints"));
-            var chatLoop = new ChatLoop(factory, display, tracePanel, trace, config, appConfig.Tools, sessionStore, welcome, memoryStore, checkpointStore, summarization);
+            var chatLoop = new ChatLoop(factory, display, tracePanel, trace, config, appConfig.Tools, sessionStore, welcome, memoryStore, checkpointStore, summarization, maxTokenCompact);
 
             // ============== 8. Ctrl+C 用 CancellationToken 转发 ==============
             // 不用 exitRequested 标志位的原因:ct 能透传到 SendAsync,LLM 流能立即中断

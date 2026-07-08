@@ -20,7 +20,12 @@ namespace ClawCode.TUI.Configuration
         //   模式对齐(appsettings.json 写字符串,ConfigurationBuilder 反射绑定)
         //   合法值: "off" | "truncate" | "llm"
         //   解析失败 → 降级到 "truncate"(走 TruncatingChatReducer,行为最稳)
-        public string Summarization { get; init; } = "truncate";
+        public string Summarization { get; init; } = "llm";
+        // Phase 22:Llm 档按 token 触发压缩的阈值。null = 走原 keepLastN 消息数触发,
+        //   非 null = 非系统消息 token 数 > MaxToken_Compact 时触发压缩。
+        //   默认 30000(直接启用 token 触发,大多数 LLM context window 128k,30k 阈值合理)
+        //   注意:这是 breaking change —— 已选 Llm 档的用户行为从消息数触发变成 token 触发
+        public int? MaxToken_Compact { get; init; } = 600000;
     }
 
     public sealed record LLMConfig
@@ -29,7 +34,7 @@ namespace ClawCode.TUI.Configuration
         public string ApiKey { get; init; } = "";
         // Endpoint:OpenAI 兼容 endpoint 的通用默认;Azure OpenAI / Ollama 用户需改
         public string Endpoint { get; init; } = "https://api.openai.com/v1";
-        public string Model { get; init; } = "deepseek-chat";
+        public string Model { get; init; } = "";
         // FastModel:便宜/快的模型,专供 Web 工具二次摘要(把长正文/搜索结果蒸馏掉,省主模型 context)
         //   留空 → 降级用 Model(同一个模型也能摘要,只是不省钱)
         //   跟 Model 共用同一 Endpoint + ApiKey(OpenAI 协议下只是 model 名不同)
