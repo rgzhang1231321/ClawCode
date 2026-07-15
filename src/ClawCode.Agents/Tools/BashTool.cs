@@ -53,6 +53,7 @@ namespace ClawCode.Agents.Tools
 
         private readonly WorkspacePathResolver _paths;
         private readonly IFrameworkApprovalCallback? _approval;
+        // Phase 4:policy 由 ToolApprovalAgent 拦;此字段保留仅为 AllowAllPolicy 安全默认(测试 / 直接调用场景)
         private readonly ICommandPermissionPolicy _permissions;
         private readonly IProcessRunner _runner;
         // 编译产物过滤:挡 bin/ obj/ node_modules/ .git/ 等(跟 Read/Write/Edit/Grep/Glob 同款)
@@ -93,13 +94,9 @@ namespace ClawCode.Agents.Tools
             int? timeoutMs = null,
             CancellationToken cancellationToken = default)
         {
-            // (1) 权限策略 —— 第一道关
-            //    Deny 立即返回,根本不问用户(用户配 deny 就是 "永不跑,无论谁问")
-            var decision = _permissions.Evaluate("Bash", command);
-            if (decision.Verdict == CommandVerdict.Deny)
-            {
-                return FormatBlocked(command, decision.Reason);
-            }
+            // Phase 4:policy.Evaluate + Ask 分支已迁到 ToolApprovalAgent + AutoApprovalRules
+            //   工具内部不再调 policy/approval;未经 ClawAgent 包装直接调用(测试 / 命令行 ad-hoc)
+            //   时,工具会无审批直跑 —— 生产环境始终走 ClawAgent + ToolApprovalAgent
             // 拦截 `~` 路径 —— 在 Windows 上 bash 通常是 WSL/git-bash,
             //   `~` 在 WSL bash 里解析为 /home/<user>(Linux 家目录),跟 workspace 的 Windows 路径不互通,
             //   LLM 写文件会落进 WSL 文件系统,后续工具调不到
@@ -109,30 +106,13 @@ namespace ClawCode.Agents.Tools
                 return $"[Blocked] bash: command contains '~' which on Windows resolves to WSL home ({System.Environment.GetEnvironmentVariable("HOME") ?? "/home/<user>"}), " +
                        "not the workspace. Use a workspace-relative path (e.g. ./scripts/x.py) or a Windows absolute path (e.g. C:\\Users\\<user>\\...).";
             }
-            // (2) Ask → 必须问用户
-            //    approval 没注册 → 拒绝(安全默认:宁愿不跑也别裸奔)
-            //    跟 ClawAgent 一致:"anyone who wants 'always ask or die' must register an always-deny callback"
-            if (decision.Verdict == CommandVerdict.Ask)
-            {
-                if (_approval is null)
-                {
-                    return FormatBlocked(command, "approval required but no callback registered");
-                }
-                // grant key 用命令"骨架"(路径 → <PATH>):批一次 rm <PATH> 后,rm /etc/y 也免问
-                //   不含路径的命令(如 `ls`)原样作为 grant key
-                //   替换 command 字段而不是加新字段:TuiApprovalCallback 用 command 作为 grant key,简单直接
-                var grantKey = BashPathExtractor.BuildGrantKey(command);
-                var argsJson = JsonSerializer.Serialize(new { command = grantKey, cwd, timeoutMs });
-                var approved = await _approval.RequestApprovalAsync("bash", argsJson, cancellationToken).ConfigureAwait(false);
-                if (!approved)
-                {
-                    return FormatBlocked(command, "user denied approval");
-                }
-            }
             // (3) Allow:直通,不问
 
             // (4) 工作目录检查 —— 跟文件工具一模一样的模式
             //    用 "exec" 作为 operation(不是 "read"/"write"):UI/审计据此分类
+            //    越界审批 RequestOutsideWorkspaceAccessAsync 保留 —— 这是执行中判断的(目标 cwd),
+            //    跟 ToolApprovalAgent 拦的"policy.Ask"是不同维度;policy 决定"这条命令能不能跑",
+            //    越界审批决定"能不能离开 workspace"
             var access = _paths.ResolveDirectoryPath(cwd);
             if (access.IsOutsideWorkspace)
             {
@@ -185,10 +165,18 @@ namespace ClawCode.Agents.Tools
             var bashArgs = string.IsNullOrEmpty(escapedParentPath)
                 ? command
                 : $"export PATH=\"$PATH:{escapedParentPath}\"; {command}";
+            // Environment 强制 UTF-8 locale + Python IO 编码:glibc / macOS 10.15+ / git-bash / WSL 都有 C.UTF-8
+            //   缺 C.UTF-8 的罕见环境(Alpine musl < 3.17)会失败 -- 比静默 GBK 乱码好
             var spec = new ProcessSpec(
                 FileName: "bash",
                 Arguments: new[] { "-c", bashArgs },
-                WorkingDirectory: workingDir);
+                WorkingDirectory: workingDir,
+                Environment: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["LC_ALL"] = "C.UTF-8",
+                    ["LANG"] = "C.UTF-8",
+                    ["PYTHONIOENCODING"] = "utf-8",
+                });
             ProcessResult result;
             try
             {

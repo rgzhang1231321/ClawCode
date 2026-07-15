@@ -1,4 +1,5 @@
 ﻿using ClawCode.Core.Models;
+using Microsoft.Extensions.AI;
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -18,11 +19,34 @@ namespace ClawCode.Core.Interfaces
         /// <summary>
         /// 发送一条用户消息，异步产出 AgentStreamChunk 流。流中可能包含多条消息、工具调用、工具结果等。
         /// 调用方负责消费整个流（直到TurnComplete）,下一次 SendAsync 会开启新的轮次
+        ///
+        /// 深接入 InputRequest 后:流也可能以 <see cref="AgentStreamChunk.InputRequest"/> 结束(不 yield TurnComplete),
+        /// 表示 agent 挂起等待用户审批/输入。调用方此时应:
+        ///   1. 渲染审批 UI
+        ///   2. 用户决定后调 <see cref="ContinueAsync"/> 带 <see cref="InputResponseContent"/> 恢复
         /// </summary>
         /// <param name="userMessage"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
         IAsyncEnumerable<AgentStreamChunk> SendAsync(string userMessage, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// 当前 agent 是否处于"等待用户输入"的挂起状态。
+        /// true = 上一次 SendAsync 以 <see cref="AgentStreamChunk.InputRequest"/> 结束,等待 <see cref="ContinueAsync"/> 恢复。
+        /// false = 上一轮已 TurnComplete,下次应走 <see cref="SendAsync"/>。
+        /// </summary>
+        bool HasPendingInputRequest { get; }
+
+        /// <summary>
+        /// 用用户输入的审批响应恢复挂起的 agent,继续产出 AgentStreamChunk 流。
+        /// 调用前置:<see cref="HasPendingInputRequest"/> == true,否则抛 InvalidOperationException。
+        /// 流可能再次以 <see cref="AgentStreamChunk.InputRequest"/> 结束(多个工具批量审批场景)。
+        /// </summary>
+        /// <param name="response">MEAI 的 <see cref="AIContent"/> 子类:<see cref="ToolApprovalResponseContent"/>(单次 y/n)
+        /// 或 <see cref="AlwaysApproveToolApprovalResponseContent"/>(standing rule,以后都放行)。MAF ToolApprovalAgent
+        /// 会把 AlwaysApprove 内的规则抽取到 <see cref="ToolApprovalState"/>,随 session 自动持久化。</param>
+        /// <param name="cancellationToken"></param>
+        IAsyncEnumerable<AgentStreamChunk> ContinueAsync(AIContent response, CancellationToken cancellationToken = default);
         /// <summary>
         /// 抛弃当前会话历史，开新的session.下次SendAsync是干净的第一句。
         /// </summary>

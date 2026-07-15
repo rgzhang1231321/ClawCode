@@ -88,27 +88,8 @@ namespace ClawCode.Agents.Tools
                 return "[Error] EditFile requires a non-null 'newContent' argument.";
             }
 
-            // ===== 第 0 步:权限策略(Phase X 新增)=====
-            //   跟 WriteFileTool 完全同款:policy.Deny → [Blocked],policy.Ask → approval
-            //   工具名 "Edit"(跟 "Write" 平级,不是 "Bash" 类)
-            var decision = _permissions.Evaluate("Edit", path);
-            if (decision.Verdict == CommandVerdict.Deny)
-            {
-                return FormatBlocked(path, decision.Reason);
-            }
-            if (decision.Verdict == CommandVerdict.Ask)
-            {
-                if (_approval is null)
-                {
-                    return FormatBlocked(path, "approval required but no callback registered");
-                }
-                var argsJson = JsonSerializer.Serialize(new { path, oldContentPreview = oldContent.Length > 100 ? oldContent[..100] + "..." : oldContent });
-                var approved = await _approval.RequestApprovalAsync("edit", argsJson, cancellationToken).ConfigureAwait(false);
-                if (!approved)
-                {
-                    return FormatBlocked(path, "user denied approval");
-                }
-            }
+            // ===== Phase 4:权限策略已迁到 ToolApprovalAgent + AutoApprovalRules =====
+            //   工具内部不再调 policy/approval;越界路径仍走 RequestOutsideWorkspaceAccessAsync
 
             // (1) 解析路径(归一化 + 越界判断)—— 跟 Read/Write 一模一样的入口
             var access = _paths.ResolveFilePath(path);

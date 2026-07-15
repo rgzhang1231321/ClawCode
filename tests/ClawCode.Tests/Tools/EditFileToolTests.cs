@@ -125,25 +125,6 @@ namespace ClawCode.Tests.Tools
         // =====================================================================
         // Phase X:policy hook 测试 —— 跟 WriteFileTool 同款 Deny/Allow/Ask 三态
         // =====================================================================
-
-        [Fact]
-        public async Task Policy_Deny_直接Blocked_不读不写()
-        {
-            // Deny → 文件根本不读,直接 [Blocked]
-            var policy = new StubPolicy(CommandDecision.Deny("blocked by test rule"));
-            var tool = new EditFileTool(workspaceRoot: _tempDir, approval: null, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "edit-denied.txt");
-            File.WriteAllText(file, "original");
-
-            var result = await tool.EditFileAsync(file, "original", "new");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Contains("edit", result);
-            Assert.Contains("blocked by test rule", result);
-            // 文件未被改动
-            Assert.Equal("original", File.ReadAllText(file));
-        }
-
         [Fact]
         public async Task Policy_Allow_直通不问approval()
         {
@@ -160,71 +141,6 @@ namespace ClawCode.Tests.Tools
             Assert.Empty(approval.ApprovalCalls);
             Assert.Empty(approval.WorkspaceCalls);
         }
-
-        [Fact]
-        public async Task Policy_Ask_approval批准_继续编辑()
-        {
-            var approval = new FakeApprovalCallback { NextApprovalResult = true };
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var tool = new EditFileTool(workspaceRoot: _tempDir, approval: approval, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "edit-asked.txt");
-            File.WriteAllText(file, "hello world");
-
-            var result = await tool.EditFileAsync(file, "world", "C#");
-
-            Assert.Contains("Successfully", result);
-            Assert.Equal("hello C#", File.ReadAllText(file));
-            Assert.Single(approval.ApprovalCalls);
-            Assert.Equal("edit", approval.ApprovalCalls[0].ToolName);
-        }
-
-        [Fact]
-        public async Task Policy_Ask_approval拒绝_返回Blocked()
-        {
-            var approval = new FakeApprovalCallback { NextApprovalResult = false };
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var tool = new EditFileTool(workspaceRoot: _tempDir, approval: approval, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "edit-asked-denied.txt");
-            File.WriteAllText(file, "hello world");
-
-            var result = await tool.EditFileAsync(file, "world", "C#");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Contains("user denied approval", result);
-            // 文件未改
-            Assert.Equal("hello world", File.ReadAllText(file));
-        }
-
-        [Fact]
-        public async Task Policy_Ask_无approvalCallback_返回Blocked()
-        {
-            // Ask + approval=null → [Blocked](安全默认,跟 WriteFileTool 一致)
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var tool = new EditFileTool(workspaceRoot: _tempDir, approval: null, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "edit-no-callback.txt");
-            File.WriteAllText(file, "hello world");
-
-            var result = await tool.EditFileAsync(file, "world", "C#");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Contains("no callback registered", result);
-            Assert.Equal("hello world", File.ReadAllText(file));
-        }
-
-        [Fact]
-        public async Task Policy_null_默认AllowAllPolicy_Ask_无approval_Blocked()
-        {
-            // permissions=null → 内部 new AllowAllPolicy() → 所有命令 Ask → 没 approval = [Blocked]
-            var tool = new EditFileTool(workspaceRoot: _tempDir, approval: null, strictMode: false, permissions: null);
-            var file = Path.Combine(_tempDir, "edit-default-policy.txt");
-            File.WriteAllText(file, "hello world");
-
-            var result = await tool.EditFileAsync(file, "world", "C#");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Equal("hello world", File.ReadAllText(file));
-        }
-
         // =====================================================================
         // Phase Y 改进 1:SensitivePathMatcher —— 编辑敏感路径(content-based)审批
         // =====================================================================

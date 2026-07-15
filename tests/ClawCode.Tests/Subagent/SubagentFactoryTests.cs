@@ -17,7 +17,7 @@ namespace ClawCode.Tests.Subagent
     ///   1) 构造返非空 ISubagentHandle
     ///   2) 工具白名单只含只读工具(写工具被强制排除)
     ///   3) 纯文本响应 → Digest 含文本
-    ///   4) 调 ReadFile 工具 → 成功执行 + Digest 含 Read 结果 + Iterations=1
+    ///   4) 调 Read 工具 → 成功执行 + Digest 含 Read 结果 + Iterations=1
     ///   5) 调 WriteFile 工具 → 工具白名单拦截(FunctionInvocation middleware 找不到工具)
     ///   6) 超时 → Success=false
     ///   7) 异常 → Success=false 含异常信息
@@ -99,7 +99,7 @@ namespace ClawCode.Tests.Subagent
             Assert.NotNull(tools);
             var toolNames = tools!.Select(t => t.Name).ToHashSet();
             // 必须包含 4 个只读工具
-            Assert.Contains("ReadFile", toolNames);
+            Assert.Contains("Read", toolNames);
             Assert.Contains("Glob", toolNames);
             Assert.Contains("Grep", toolNames);
             Assert.Contains("Explore", toolNames);
@@ -132,23 +132,23 @@ namespace ClawCode.Tests.Subagent
         }
 
         // ============================================================================
-        // 4) 调 ReadFile 工具 → 成功执行 + Iterations=1 + Digest 含 Read 结果
+        // 4) 调 Read 工具 → 成功执行 + Iterations=1 + Digest 含 Read 结果
         // ============================================================================
         [Fact]
         public async Task RunAsync_调Read工具_成功执行_返Digest含Read结果()
         {
-            // 第一轮:GetResponseAsync 返回 Assistant(含 ReadFile 的 FunctionCallContent)→
-            //         middleware 调 ReadFile 工具,得到 "subagent test content",
+            // 第一轮:GetResponseAsync 返回 Assistant(含 Read 的 FunctionCallContent)→
+            //         middleware 调 Read 工具,得到 "subagent test content",
             //         把结果作为 user message 塞回 history,再次调 GetResponseAsync
             // 第二轮:GetResponseAsync 返回 Assistant(纯文本)→ 终止
             var chat = new FakeChatClient
             {
                 NonStreamingResponses = new Queue<ChatResponse>(new[]
                 {
-                    // 第一轮:模型决定调 ReadFile
+                    // 第一轮:模型决定调 Read
                     new ChatResponse(new ChatMessage(ChatRole.Assistant, new List<AIContent>
                     {
-                        new FunctionCallContent("call-1", "ReadFile", new Dictionary<string, object?>
+                        new FunctionCallContent("call-1", "Read", new Dictionary<string, object?>
                         {
                             ["path"] = _testFile
                         })

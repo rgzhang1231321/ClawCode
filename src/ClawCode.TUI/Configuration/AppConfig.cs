@@ -39,6 +39,12 @@ namespace ClawCode.TUI.Configuration
         //   留空 → 降级用 Model(同一个模型也能摘要,只是不省钱)
         //   跟 Model 共用同一 Endpoint + ApiKey(OpenAI 协议下只是 model 名不同)
         public string FastModel { get; init; } = "";
+
+        /// <summary>
+        /// LLM 请求失败重试配置。默认 5 次重试 + 指数退避 + jitter。
+        /// null = 用 <see cref="LlmRetryConfig"/> 默认值。配置段 "LLM:Retry"。
+        /// </summary>
+        public LlmRetryConfig? Retry { get; init; } = new();
     }
 
     public sealed record WorkspaceConfig

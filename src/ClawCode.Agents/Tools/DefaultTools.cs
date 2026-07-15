@@ -42,9 +42,12 @@ namespace ClawCode.Agents.Tools
         {
             return new AIFunction[]
             {
-                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode, sensitivePaths).ReadFileAsync),
-                AIFunctionFactory.Create(new WriteFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).WriteFileAsync),
-                AIFunctionFactory.Create(new EditFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).EditFileAsync),
+                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode, sensitivePaths).ReadFileAsync, name: "Read"),
+                // Phase 6:Write/Edit 工具显式传 name="Write"/"Edit" -- 跟 policy 规则字符串("Write(/etc/**)")
+                //   和 docs 对齐,不让 AIFunctionFactory 用方法名 "WriteFile"/"EditFile"(那是 C# 命名,不是用户认知)
+                //   policy.Evaluate(toolName, ...) 拿到的 toolName 必须跟用户配的 rule 一致才能命中
+                AIFunctionFactory.Create(new WriteFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).WriteFileAsync, name: "Write"),
+                AIFunctionFactory.Create(new EditFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).EditFileAsync, name: "Edit"),
                 AIFunctionFactory.Create(new GlobTool(workspaceRoot, approval, strictMode, sensitivePaths).GlobAsync),
                 AIFunctionFactory.Create(new GrepTool(workspaceRoot, approval, strictMode, sensitivePaths).GrepAsync),
             };
@@ -60,13 +63,21 @@ namespace ClawCode.Agents.Tools
             ICommandPermissionPolicy? permissions = null,
             IProcessRunner? runner = null)
         {
-            return new AIFunction[]
+            var tools = new List<AIFunction>
             {
                 AIFunctionFactory.Create(
                     new BashTool(workspaceRoot, approval, strictMode, permissions, runner).BashAsync),
-                 AIFunctionFactory.Create(
-                    new PowerShellTool(workspaceRoot, approval, strictMode, permissions, runner).PowerShellAsync),
             };
+
+            // PowerShell 仅 Windows 启用 -- 作为 Windows 平台主 shell(非 Windows 不注册,LLM 走 Bash)
+            //   工具描述里也写明"Windows primary shell",让 LLM 在 Windows 上优先选 PowerShell
+            if (OperatingSystem.IsWindows())
+            {
+                tools.Add(AIFunctionFactory.Create(
+                    new PowerShellTool(workspaceRoot, approval, strictMode, permissions, runner).PowerShellAsync));
+            }
+
+            return tools.ToArray();
         }
 
         /// <summary>
@@ -162,7 +173,7 @@ namespace ClawCode.Agents.Tools
             var tools = new List<AIFunction>
             {
                 // ReadFileTool 永远在(子 agent 的核心工具)
-                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode, sensitivePaths).ReadFileAsync),
+                AIFunctionFactory.Create(new ReadFileTool(workspaceRoot, approval, strictMode, sensitivePaths).ReadFileAsync, name: "Read"),
                 // GlobTool 跟 Read 同模板:strictMode/sensitivePaths
                 AIFunctionFactory.Create(new GlobTool(workspaceRoot, approval, strictMode, sensitivePaths).GlobAsync),
                 // GrepTool 跟 Read 同模板

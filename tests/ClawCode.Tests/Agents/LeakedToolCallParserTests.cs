@@ -14,12 +14,12 @@ namespace ClawCode.Tests.Agents
         [Fact]
         public void MiniMax格式_剥wrapper后解析出invoke块()
         {
-            var input = "<]minimax[><invoke name=\"ReadFile\"><path>\"/tmp/a.txt\"</path></invoke><]minimax[>";
+            var input = "<]minimax[><invoke name=\"Read\"><path>\"/tmp/a.txt\"</path></invoke><]minimax[>";
             string? pending = null;
             var (clean, calls) = LeakedToolCallParser.Process(input, ref pending);
 
             Assert.Single(calls);
-            Assert.Equal("ReadFile", calls[0].ToolName);
+            Assert.Equal("Read", calls[0].ToolName);
             Assert.Contains("/tmp/a.txt", calls[0].ArgumentsJson);
             // wrapper + invoke 块都剥掉,clean 应为空
             Assert.Equal("", clean);
@@ -180,14 +180,14 @@ namespace ClawCode.Tests.Agents
         public void miniMax格式_带字段分隔符_能正常解析()
         {
             // 真实 miniMax-M3 输出形如:
-            //   <invoke name="ReadFile"><path>D:\\code\\ClawCode\\x.cs</path>][<timeout>30</timeout>][</invoke>
+            //   <invoke name="Read"><path>D:\\code\\ClawCode\\x.cs</path>][<timeout>30</timeout>][</invoke>
             // 我们的 BlockRegex 抓整个 invoke 块,StripWrappers 把 ][ 剥掉,ParamRegex 拿到干净的 value
-            var input = "<invoke name=\"ReadFile\"><path>\"D:\\\\code\\\\ClawCode\\\\x.cs\"</path>][<timeout>30</timeout>][</invoke>";
+            var input = "<invoke name=\"Read\"><path>\"D:\\\\code\\\\ClawCode\\\\x.cs\"</path>][<timeout>30</timeout>][</invoke>";
             string? pending = null;
             var (clean, calls) = LeakedToolCallParser.Process(input, ref pending);
 
             Assert.Single(calls);
-            Assert.Equal("ReadFile", calls[0].ToolName);
+            Assert.Equal("Read", calls[0].ToolName);
             // path 和 timeout 都应被解析,值里不应有 ][ 残留
             Assert.Contains("path", calls[0].ArgumentsJson);
             Assert.Contains("D:\\\\code\\\\ClawCode\\\\x.cs", calls[0].ArgumentsJson);
@@ -217,12 +217,12 @@ namespace ClawCode.Tests.Agents
         public void PascalCase标签_JSON对象_解析为ToolCall()
         {
             // 真实 dump (leak-20260706-033013-903.txt L391) 片段
-            var input = "继续读:<tool_call><ReadFile>{\"path\":\"D:\\\\code\\\\ClawCode\\\\x.cs\"}</ReadFile></tool_call> 后面文本";
+            var input = "继续读:<tool_call><Read>{\"path\":\"D:\\\\code\\\\ClawCode\\\\x.cs\"}</Read></tool_call> 后面文本";
             string? pending = null;
             var (clean, calls) = LeakedToolCallParser.Process(input, ref pending);
 
             Assert.Single(calls);
-            Assert.Equal("ReadFile", calls[0].ToolName);
+            Assert.Equal("Read", calls[0].ToolName);
             Assert.Contains("path", calls[0].ArgumentsJson);
             Assert.Contains("x.cs", calls[0].ArgumentsJson);
             // wrapper + 块都被剥,只剩前后纯文本
@@ -250,12 +250,12 @@ namespace ClawCode.Tests.Agents
         [Fact]
         public void 同chunk多个PascalCase块_都解析()
         {
-            var input = "<ReadFile>{\"path\":\"/a\"}</ReadFile> 中间 <WriteFile>{\"path\":\"/b\",\"content\":\"x\"}</WriteFile>";
+            var input = "<Read>{\"path\":\"/a\"}</Read> 中间 <WriteFile>{\"path\":\"/b\",\"content\":\"x\"}</WriteFile>";
             string? pending = null;
             var (clean, calls) = LeakedToolCallParser.Process(input, ref pending);
 
             Assert.Equal(2, calls.Count);
-            Assert.Equal("ReadFile", calls[0].ToolName);
+            Assert.Equal("Read", calls[0].ToolName);
             Assert.Equal("WriteFile", calls[1].ToolName);
             Assert.Contains("/a", calls[0].ArgumentsJson);
             Assert.Contains("/b", calls[1].ArgumentsJson);
@@ -315,12 +315,12 @@ namespace ClawCode.Tests.Agents
         [Fact]
         public void invoke和PascalCase混合_两组都解析()
         {
-            var input = "<invoke name=\"ReadFile\"><path>\"/a\"</path></invoke> 中间 <Bash>{\"command\":\"ls\"}</Bash>";
+            var input = "<invoke name=\"Read\"><path>\"/a\"</path></invoke> 中间 <Bash>{\"command\":\"ls\"}</Bash>";
             string? pending = null;
             var (clean, calls) = LeakedToolCallParser.Process(input, ref pending);
 
             Assert.Equal(2, calls.Count);
-            Assert.Equal("ReadFile", calls[0].ToolName);
+            Assert.Equal("Read", calls[0].ToolName);
             Assert.Equal("Bash", calls[1].ToolName);
             Assert.Contains("/a", calls[0].ArgumentsJson);
             Assert.Contains("ls", calls[1].ArgumentsJson);
@@ -331,12 +331,12 @@ namespace ClawCode.Tests.Agents
         [Fact]
         public void Doubao_legacy_function_calls_wrapper_剥掉并解析()
         {
-            var input = "<function_calls><invoke name=\"ReadFile\"><path>\"/a\"</path></invoke></function_calls>";
+            var input = "<function_calls><invoke name=\"Read\"><path>\"/a\"</path></invoke></function_calls>";
             string? pending = null;
             var (clean, calls) = LeakedToolCallParser.Process(input, ref pending);
 
             Assert.Single(calls);
-            Assert.Equal("ReadFile", calls[0].ToolName);
+            Assert.Equal("Read", calls[0].ToolName);
             Assert.Contains("/a", calls[0].ArgumentsJson);
             Assert.DoesNotContain("function_calls", clean);
             Assert.Null(pending);

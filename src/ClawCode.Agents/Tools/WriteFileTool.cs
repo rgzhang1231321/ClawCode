@@ -76,31 +76,8 @@ namespace ClawCode.Agents.Tools
                        "If you don't have the content yet, gather it first (AskUserQuestion, ReadFile, etc.) before calling WriteFile.";
             }
 
-            // ===== 第 1 步:权限策略(Phase X 新增)=====
-            //   在路径解析前检查,避免提前暴露目标路径
-            //   用 user-provided path 做匹配(LLM 看到的意图 = 它的输入)
-            //   规则例:"Write(/etc/**)" → 拒绝; "Write(**/*.cs)" → 允许
-            var decision = _permissions.Evaluate("Write", path);
-            if (decision.Verdict == CommandVerdict.Deny)
-            {
-                return FormatBlocked(path, decision.Reason);
-            }
-            if (decision.Verdict == CommandVerdict.Ask)
-            {
-                if (_approval is null)
-                {
-                    return FormatBlocked(path, "approval required but no callback registered");
-                }
-                // 给 approval 的 argsJson:用户看到的是 path,UI 据此弹"是否允许写 path"
-                var argsJson = JsonSerializer.Serialize(new { path });
-                var approved = await _approval.RequestApprovalAsync("write", argsJson, cancellationToken).ConfigureAwait(false);
-                if (!approved)
-                {
-                    return FormatBlocked(path, "user denied approval");
-                }
-            }
-            // Allow:直通,不问
-
+            // ===== Phase 4:权限策略已迁到 ToolApprovalAgent + AutoApprovalRules =====
+            //   工具内部不再调 policy/approval;越界路径仍走 RequestOutsideWorkspaceAccessAsync
             // ===== 第 2 步:路径解析(同 ReadFileTool) =====
             var access = _paths.ResolveFilePath(path);
 

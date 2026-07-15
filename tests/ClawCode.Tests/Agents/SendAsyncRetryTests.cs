@@ -67,7 +67,7 @@ namespace ClawCode.Tests.Agents
                 {
                     new List<ChatResponseUpdate>
                     {
-                        new(ChatRole.Assistant, "我先看看文件 <invoke name=\"ReadFile\"><path>\"/tmp/x\"</path></invoke>")
+                        new(ChatRole.Assistant, "我先看看文件 <invoke name=\"Read\"><path>\"/tmp/x\"</path></invoke>")
                     },
                     // 第二轮:model 改成正常 tool_calls(我们空工具集 → MAF pipeline 报"unknown tool"会再调 LLM,所以实际 >2 次)
                     //   但 retry 行为(leak → 正常 tool_calls)已发生,这是核心断言
@@ -75,7 +75,7 @@ namespace ClawCode.Tests.Agents
                     {
                         new(ChatRole.Assistant, new AIContent[]
                         {
-                            new FunctionCallContent("call-1", "ReadFile", new Dictionary<string, object?> { ["path"] = "/tmp/x" })
+                            new FunctionCallContent("call-1", "Read", new Dictionary<string, object?> { ["path"] = "/tmp/x" })
                         })
                     }
                 })
@@ -91,12 +91,12 @@ namespace ClawCode.Tests.Agents
             // 关键不变量:
             // 1) 首轮泄漏被检测到 → ToolCall(chunk) + ToolResult(format-error) + AutoRetry 三个事件都出现
             // 2) retry 真的发生 → FakeChatClient 至少被调了 2 次
-            // 3) 第二轮真的返回了 FunctionCallContent → 至少一个 ToolCall 是 ReadFile
+            // 3) 第二轮真的返回了 FunctionCallContent → 至少一个 ToolCall 是 Read
             //   (由于 MAF pipeline 还会再调 LLM 处理"unknown tool"错误,call 数 > 2,这里不卡具体数)
             Assert.Contains(chunks, c => c is AgentStreamChunk.AutoRetry);
-            Assert.Contains(chunks, c => c is AgentStreamChunk.ToolCall tc && tc.ToolName == "ReadFile");
+            Assert.Contains(chunks, c => c is AgentStreamChunk.ToolCall tc && tc.ToolName == "Read");
             Assert.Contains(chunks, c => c is AgentStreamChunk.ToolResult tr
-                && tr.ToolName == "ReadFile" && !tr.IsSuccess
+                && tr.ToolName == "Read" && !tr.IsSuccess
                 && tr.ResultText.Contains("Format Error"));
             Assert.True(chat.Calls.Count >= 2, $"期望 retry 至少 1 次(>=2 call),实际 {chat.Calls.Count}");
         }

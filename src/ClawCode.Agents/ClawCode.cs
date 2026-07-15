@@ -1,11 +1,14 @@
+using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
 using ClawCode.Core.Observability;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Compaction;
 using Microsoft.Extensions.AI;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -26,16 +29,48 @@ namespace ClawCode.Agents
         private readonly IFrameworkTrace _trace;              // 事件总线(Phase 8 才真正用)
         private readonly IFrameworkApprovalCallback _approvalCallback;  // 审批回调(Phase 7 才用)
         private readonly SessionId _sessionId;                // 我们自己的会话 id,跟 MAF 的 _session 不是一个东西!
-        private readonly SummarizationMode _summarization;    // Phase 20:压缩模式(从 AgentFactory 透传)
+        private readonly SummarizationMode _summarization;    // Phase 20:压缩模式(从 AgentFactory 透传) -- 仅用于 CompactAsync 的 strategyName 文案
+        // Phase 7+:MAF Compaction 策略实例(替代旧 ChatReducer 装配)。
+        //   null = SummarizationMode.Off,CompactAsync 走 "off" 分支(no-op)
+        //   非 null = CompactAsync 调 CompactionProvider.CompactAsync 静态 helper 跑一次压缩
+        #pragma warning disable MAAI001
+        private readonly CompactionStrategy? _compactionStrategy;
+#pragma warning restore MAAI001
+        // Phase Z:命令级权限策略 -- 主循环用来区分 ToolApprovalRequestContent 的 Deny(自动拒)/Ask(问用户)
+        //   null = 没接 ToolApprovalAgent(老行为 / 单测场景),所有 ToolApprovalRequestContent 都走 Ask
+        private readonly ICommandPermissionPolicy? _permissions;
+        // Phase 4:todo 状态存储 -- SendAsync 每轮自动注入当前 todo 状态作为 <system-reminder>
+        //   null = 不注入(向后兼容 Subagent / 单测 / 老调用方)
+        //   非 null = todoStore 有内容时才注入(空列表不注入,省 token)
+        private readonly ITodoStore? _todoStore;
         // 构造时计算一次的 AgentId —— 避免表达式属性每次访问都生成新 ID
         //   之前用 `Id => string.IsNullOrWhiteSpace(_config.Id.Value) ? AgentId.New() : _config.Id;`
         //   每次读 Id 都跑三元表达式,_config.Id 为空时每次都 AgentId.New(),会破坏 Id 稳定性
         //   (外部用 Id 做 session/trace key 的话,每次读都不一样,关联会断)
         private readonly AgentId _id;
         private MafAgent.AgentSession? _session;              // MAF 的 session,真正存聊天历史的地方
+        // Phase Z:挂起-恢复状态
+        //   _hasPendingInputRequest=true 表示上次 SendAsync 以 InputRequest chunk 结束,等 ContinueAsync 恢复
+        //   _lastRequestId 关联 MAF ToolApprovalRequestContent.RequestId,ContinueAsync 带的 response 要对上
+        private bool _hasPendingInputRequest;
+        private string? _lastRequestId;
         private bool _disposed;
 
-        public ClawCode(MafAgent.AIAgent innerAgent, AgentConfig config, IFrameworkTrace trace, IFrameworkApprovalCallback approvalCallback, SummarizationMode summarization = SummarizationMode.Truncate)
+        // 工具调用 args / result 序列化用的共享 options -- Encoder 用 UnicodeRanges.All,
+        //   覆盖所有 CJK / emoji / RTL;TracePanel / SessionStore / 决策日志看到的是原文,不是 \uXXXX 转义
+        //   不用 UnsafeRelaxedJsonEscaping:那会放行 < > &,SessionStore 落盘的 JSON 会被 grep + /sessions 读回,保留 HTML-meta 转义更稳
+        internal static readonly JsonSerializerOptions s_argsJsonOpts = new()
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(
+                System.Text.Unicode.UnicodeRanges.All)
+        };
+
+        public ClawCode(MafAgent.AIAgent innerAgent, AgentConfig config, IFrameworkTrace trace, IFrameworkApprovalCallback approvalCallback, SummarizationMode summarization = SummarizationMode.Truncate,
+#pragma warning disable MAAI001
+            CompactionStrategy? compactionStrategy = null,
+#pragma warning restore MAAI001
+            ICommandPermissionPolicy? permissions = null,
+            ITodoStore? todoStore = null)
         {
             _innerAgent = innerAgent ?? throw new ArgumentNullException(nameof(innerAgent));
             _config = config ?? throw new ArgumentNullException(nameof(config));
@@ -43,6 +78,9 @@ namespace ClawCode.Agents
             _approvalCallback = approvalCallback ?? throw new ArgumentNullException(nameof(approvalCallback));
             _sessionId = SessionId.New();
             _summarization = summarization;
+            _compactionStrategy = compactionStrategy;
+            _permissions = permissions;
+            _todoStore = todoStore;
             // 构造期计算一次:空 Id 用新生成的(每次实例都稳定),非空直接透传 config 里的
             _id = string.IsNullOrWhiteSpace(_config.Id.Value) ? AgentId.New() : _config.Id;
         }
@@ -53,6 +91,14 @@ namespace ClawCode.Agents
         public string Name => string.IsNullOrWhiteSpace(_config.Name) ? "ClawCode" : _config.Name;
 
         public SessionId CurrentSessionId => _sessionId;
+
+        /// <summary>
+        /// 当前 agent 是否处于"等待用户输入"的挂起状态。
+        /// true = 上次 SendAsync 以 <see cref="AgentStreamChunk.InputRequest"/> 结束,等待 <see cref="ContinueAsync"/> 恢复。
+        /// false = 上一轮已 TurnComplete,下次应走 <see cref="SendAsync"/>。
+        /// </summary>
+        public bool HasPendingInputRequest => _hasPendingInputRequest;
+
         public async ValueTask DisposeAsync()
         {
             //先释放 session,再释放 agent —— 反过来不行,session 内部可能持有对 agent 的引用。
@@ -162,6 +208,20 @@ namespace ClawCode.Agents
             {
                 new(ChatRole.User, userMessage),
             };
+            // Phase 4:注入当前 todo 状态 reminder(类似 Claude Code 的 <system-reminder>)
+            //   只在 todoStore 非空且有 todo 时注入(空列表不注入,省 token)
+            //   用 ChatRole.User + <system-reminder> 标签(跟 Claude Code 一致;不用 ChatRole.System
+            //   因为 OpenAI 协议下 System role 在某些模型会被忽略或特殊处理)
+            //   todoStore 为 null 时(Subagent / 单测 / 老调用方)不注入,行为向后兼容
+            if (_todoStore is not null)
+            {
+                var todos = _todoStore.GetAll();
+                if (todos.Count > 0)
+                {
+                    var reminder = BuildTodoReminder(todos);
+                    pendingMessages.Add(new ChatMessage(ChatRole.User, reminder));
+                }
+            }
             // 最多重试 1 次(总共 2 次 RunStreamingAsync)。Cap=2 是经验值:
             //   泄漏率 <50% 时 1 次 retry 足够;模型持续泄漏时 stop retry 让 UI 显示 [Format Error]
             //   防 LLM 死循环烧 token,跟 UseFunctionInvocation 的 MaximumIterationsPerRequest 同思路
@@ -242,7 +302,7 @@ namespace ClawCode.Agents
                                 break;
 
                             case FunctionCallContent fc:
-                                var argsJson = JsonSerializer.Serialize(fc.Arguments);
+                                var argsJson = JsonSerializer.Serialize(fc.Arguments, s_argsJsonOpts);
                                 // 启 Stopwatch —— 从 fc 这一刻开始计时,到对应 fr 那刻算 elapsed
                                 //   放在字典 value 里,跟 (Name, ArgsJson) 一起,fr 时一起取出来
                                 callMeta[fc.CallId] = (fc.Name, argsJson, Stopwatch.StartNew());
@@ -278,7 +338,7 @@ namespace ClawCode.Agents
                                     null => "(no result)",
                                     string s => s,
                                     System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.String => je.GetString() ?? "(empty)",
-                                    _ => JsonSerializer.Serialize(fr.Result)
+                                    _ => JsonSerializer.Serialize(fr.Result, s_argsJsonOpts)
                                 };
                                 var isError = fr.Exception is not null;
                                 yield return new AgentStreamChunk.ToolResult(name, resultText, !isError);
@@ -306,6 +366,41 @@ namespace ClawCode.Agents
                                 var totalTok = (int)(details?.TotalTokenCount ?? 0);
                                 yield return new AgentStreamChunk.Usage(inTok, outTok, totalTok);
                                 break;
+                            // Phase Z:ToolApprovalAgent 流出 ToolApprovalRequestContent -- 工具调用需要审批
+                            //   1) 调 _permissions.Evaluate 拿 verdict:
+                            //      - Deny -> 构造 approved=false 的 ToolApprovalResponseContent,继续流(不挂起)
+                            //      - Ask  -> yield InputRequest chunk + yield break(挂起,等用户决定)
+                            //   2) Ask 路径清 _hasPendingInputRequest=true 让 ChatLoop 检测到挂起状态
+                            //   注:AutoApprovalRule 已把 policy.Allow 决策落地,这里只处理 Deny/Ask
+                            case ToolApprovalRequestContent approval when approval.ToolCall is FunctionCallContent fc:
+                                var commandLike = ExtractCommandLikeArg(fc.Name, fc.Arguments);
+                                var verdict = _permissions?.Evaluate(fc.Name, commandLike);
+                                if (verdict?.Verdict == CommandVerdict.Deny)
+                                {
+                                    // 自动拒绝:不挂起,流继续
+                                    await _trace.PublishAsync(new InputRequestResolved(approval.RequestId, "auto-denied"), cancellationToken).ConfigureAwait(false);
+                                    var denyResponse = approval.CreateResponse(approved: false, verdict?.Reason ?? "blocked by policy");
+                                    // 把 deny response 包成 user message,放进 pendingMessages 让下一轮 RunStreamingAsync 收到
+                                    //   不 append 到当前流(MAF 已 yield break) -- 改用本轮 attempt 重新跑 RunStreamingAsync
+                                    pendingMessages = [new ChatMessage(ChatRole.User, [denyResponse])];
+                                    // 通知渲染层:Deny 自动拒了(不挂起)
+                                    await _trace.PublishAsync(new DecisionRecorded(
+                                        Decision: "tool.auto-denied",
+                                        Context: $"{fc.Name}({TruncateArgs(JsonSerializer.Serialize(fc.Arguments, s_argsJsonOpts), 50)})",
+                                        Outcome: "denied",
+                                        DurationMs: 0), cancellationToken).ConfigureAwait(false);
+                                    continue;  // 跳出当前 attempt,下一轮 attempt 跑 RunStreamingAsync 把 deny response 喂给 LLM
+                                }
+                                // Ask 路径:yield InputRequest + yield break,挂起等用户决定
+                                _hasPendingInputRequest = true;
+                                _lastRequestId = approval.RequestId;
+                                await _trace.PublishAsync(new InputRequestEmitted(approval.RequestId, fc.Name), cancellationToken).ConfigureAwait(false);
+                                yield return new AgentStreamChunk.InputRequest(
+                                    approval.RequestId,
+                                    fc.Name,
+                                    JsonSerializer.Serialize(fc.Arguments, s_argsJsonOpts),
+                                    approval);
+                                yield break;
                         }
                     }
                 }
@@ -337,17 +432,16 @@ namespace ClawCode.Agents
             }
             yield return new AgentStreamChunk.TurnComplete();
         }
-        // Phase 20:手动压缩当前会话历史
-        //   1) 拿当前 session 的 in-memory messages(MEAI 10.7 InMemoryChatHistoryProvider
-        //      把状态存在 session.StateBag 里,AgentSessionExtensions.TryGetInMemoryChatHistory 拿)
-        //   2) 调 ChatReducer.ReduceAsync(强制跑一次压缩)
-        //   3) 把压缩结果写回 session(Azure:AgentSessionExtensions.SetInMemoryChatHistory)
+        // Phase 7+:手动压缩当前会话历史(替代旧 ChatReducer.ReduceAsync 路径)
+        //   1) 拿当前 session 的 in-memory messages(AgentSessionExtensions.TryGetInMemoryChatHistory)
+        //   2) 调 CompactionProvider.CompactAsync(_compactionStrategy, messages, null, ct) 静态 helper
+        //      等价于"跑一次 strategy.CompactCoreAsync,把压缩后的 messages 拿回来"
+        //   3) 把结果写回 session(AgentSessionExtensions.SetInMemoryChatHistory)
         //
         //   边界:
-        //   - 无 session(刚启动没聊过)→ 返 (0, 0, "no session")
-        //   - summarization=Off(没挂 reducer)→ 返当前消息数,strategy="off"(给用户提示)
-        //   - 压缩前后消息数一样(reducer 决定无需压缩)→ 返 (n, n, strategy)
-        //   - LLM 摘要失败(LlmSummaryChatReducer 内部 catch)→ 走"还原 list"路径,结果=压缩前,strategy="llm"(其实没压成)
+        //   - 无 session -> 返 (0, 0, "no session")
+        //   - _compactionStrategy null(summarization=Off) -> 返当前消息数,strategy="off"
+        //   - LLM 摘要失败(SummarizationCompactionStrategy 内部 catch,IsExcluded 还原) -> 走原 list 路径
         public async Task<CompactResult> CompactAsync(CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
@@ -355,28 +449,14 @@ namespace ClawCode.Agents
             {
                 return new CompactResult(0, 0, "no session");
             }
-
-            // 拿当前 session 里的 in-memory messages(MAF/M.E.AI 10.7 stable API)
-            //   失败(messages=null)表示 session 没挂 InMemoryChatHistoryProvider(理论上不应该,
-            //   AgentFactory 装配时一定会挂,除非未来扩展加别的 provider)
             if (!AgentSessionExtensions.TryGetInMemoryChatHistory(_session, out var messages))
             {
                 return new CompactResult(0, 0, "no in-memory history");
             }
-
-            // 拿 ChatHistoryProvider 上的 ChatReducer(只读属性)
-            //   MAF ChatClientAgent.ChatHistoryProvider getter(基类 AIAgent 不暴露这个,
-            //   _innerAgent 在 AgentFactory 里就是 ChatClientAgent,直接强转)
-            //   ChatReducer 又是 InMemoryChatHistoryProvider 上的具体属性(基类 ChatHistoryProvider 没有)
-            //   null = 走 MAF 默认(没挂 reducer,summarization=Off) → 视作 "off"
-            var chatClientAgent = _innerAgent as MafAgent.ChatClientAgent;
-            var inMemoryProvider = chatClientAgent?.ChatHistoryProvider as MafAgent.InMemoryChatHistoryProvider;
-            var reducer = inMemoryProvider?.ChatReducer;
-            if (reducer is null)
+            if (_compactionStrategy is null)
             {
                 return new CompactResult(messages.Count, messages.Count, "off");
             }
-
             var strategyName = _summarization switch
             {
                 SummarizationMode.Off => "off",
@@ -386,27 +466,20 @@ namespace ClawCode.Agents
             };
             try
             {
-                // 真 async —— LlmSummaryChatReducer 会调 LLM,网络抖动几秒很正常
-                //   之前 .GetAwaiter().GetResult() 在 TUI 主线程会冻结 Spectre.Console 渲染
-                //   ConfigureAwait(false) 避免回弹到 UI sync context
-                var reduced = await reducer.ReduceAsync(messages, cancellationToken).ConfigureAwait(false);
-                if (reduced is null)
-                {
-                    return new CompactResult(messages.Count, messages.Count, strategyName);
-                }
-                // SetInMemoryChatHistory 第二个参数要 List<ChatMessage>(不是 IList),显式 ToList
-                var reducedList = reduced as List<ChatMessage> ?? reduced.ToList();
-                // 写回 session 的 in-memory state(替换原 messages)
-                AgentSessionExtensions.SetInMemoryChatHistory(_session, reducedList);
-                return new CompactResult(messages.Count, reducedList.Count, strategyName);
+#pragma warning disable MAAI001
+                var compacted = await CompactionProvider.CompactAsync(
+                    _compactionStrategy, messages, logger: null, cancellationToken).ConfigureAwait(false);
+#pragma warning restore MAAI001
+                var compactedList = compacted as IList<ChatMessage> ?? compacted.ToList();
+                AgentSessionExtensions.SetInMemoryChatHistory(_session, compactedList.ToList());
+                return new CompactResult(messages.Count, compactedList.Count, strategyName);
             }
             catch (OperationCanceledException)
             {
-                throw;   // 取消语义不能吞
+                throw;
             }
             catch (Exception)
             {
-                // 任何意外 → 返当前消息数,strategy="error",不破坏 session
                 return new CompactResult(messages.Count, messages.Count, "error");
             }
         }
@@ -423,6 +496,196 @@ namespace ClawCode.Agents
         //   50 字符够 LLM 看"调了啥参数",长 JSON/长路径截断即可
         private static string TruncateArgs(string s, int max) =>
             string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..max] + "…";
+
+        // Phase 4:拼当前 todo 状态的 <system-reminder> 字符串(对标 Claude Code 的 system-reminder 语义)
+        //   每轮 SendAsync 注入一次,让 LLM 在 plan/execute 时始终看到"当前在做什么、下一步是什么"
+        //   格式:
+        //     <system-reminder>
+        //     Current todo list:
+        //       [x] <completed content>
+        //       [~] <in-progress content> (in progress: <activeForm>)
+        //       [ ] <pending content>
+        //     Update with TodoWrite tool when status changes.
+        //     </system-reminder>
+        //   [x]=completed / [~]=in_progress / [ ]=pending -- 视觉上跟 markdown 任务列表一致
+        //   in_progress 项额外带 ActiveForm("正在做什么"的进行时),其它状态不带(省 token)
+        //   由 SendAsync 在 todoStore 有内容时调用,空列表不调用(由调用方保证)
+        //   显式 fully-qualified TodoItem:Microsoft.Agents.AI 也定义了同名 TodoItem,避免歧义
+        private static string BuildTodoReminder(IReadOnlyList<Core.Models.TodoItem> todos)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("<system-reminder>");
+            sb.AppendLine("Current todo list:");
+            foreach (var t in todos)
+            {
+                // Status 是 string(不是 enum):LLM JSON 直接透传,switch 用字符串模式匹配
+                //   "completed" / "in_progress" / 其他(p含 pending 也走这里 -- 默认 "[ ]")
+                var mark = t.Status switch
+                {
+                    TodoStatuses.Completed => "[x]",
+                    TodoStatuses.InProgress => "[~]",
+                    _ => "[ ]",
+                };
+                var line = $"  {mark} {t.Content}";
+                if (t.Status == TodoStatuses.InProgress)
+                {
+                    line += $" (in progress: {t.ActiveForm})";
+                }
+                sb.AppendLine(line);
+            }
+            sb.AppendLine("Update with TodoWrite tool when status changes.");
+            sb.AppendLine("</system-reminder>");
+            return sb.ToString();
+        }
+
+        // 从 FunctionCallContent.Arguments 抽 policy.Evaluate 用的 command/path 字段
+        //   Bash/PowerShell/RunScript 抽 "command",Write/Edit 抽 "path",其它返空串(让 policy 默认 Ask)
+        //   跟 AgentFactory.EvaluateForTool 的同名逻辑同源,这里单写一份避免跨程序集 internal 依赖
+        private static string ExtractCommandLikeArg(string toolName, IDictionary<string, object?>? arguments)
+        {
+            var key = toolName switch
+            {
+                "Bash" or "PowerShell" or "RunScript" => "command",
+                "Write" or "Edit" => "path",
+                _ => null,
+            };
+            if (key is null || arguments is null || !arguments.TryGetValue(key, out var v) || v is null)
+            {
+                return string.Empty;
+            }
+            return v switch
+            {
+                string s => s,
+                System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.String => je.GetString() ?? string.Empty,
+                _ => v.ToString() ?? string.Empty,
+            };
+        }
+
+        // Phase Z:用用户输入的审批响应恢复挂起的 agent,继续产出 AgentStreamChunk 流。
+        //   调用前置:_hasPendingInputRequest==true(否则 throw InvalidOperationException)。
+        //   response 包成 ChatMessage(ChatRole.User, [response]) 喂给 _innerAgent.RunStreamingAsync,
+        //   MAF ToolApprovalAgent 收到 response 后内部判断:
+        //     - ToolApprovalResponseContent(approved=true)  -> 放行对应 ToolCall,工具执行,继续 yield ToolResult/Text
+        //     - ToolApprovalResponseContent(approved=false) -> 把拒绝结果塞回 FunctionResultContent,LLM 看到"被拒",决定下一步
+        //     - AlwaysApproveToolApprovalResponseContent    -> 把规则写入 ToolApprovalState.Rules,以后同工具同参数自动放行
+        //   流可能再次以 InputRequest 结束(批量审批场景)。
+        public async IAsyncEnumerable<AgentStreamChunk> ContinueAsync(AIContent response, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+            if (!_hasPendingInputRequest)
+            {
+                throw new InvalidOperationException("No pending InputRequest to continue. Call SendAsync first.");
+            }
+            if (_session is null)
+            {
+                _hasPendingInputRequest = false;
+                yield break;
+            }
+
+            var callMeta = new Dictionary<string, (string Name, string ArgsJson, Stopwatch Sw)>(StringComparer.Ordinal);
+            var inThink = false;
+            var tagBuf = new StringBuilder();
+            string? leakedPending = null;
+
+            var continueMessages = new List<ChatMessage>
+            {
+                new(ChatRole.User, [response]),
+            };
+
+            await foreach (var update in _innerAgent.RunStreamingAsync(continueMessages, _session, cancellationToken: cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                foreach (var content in update.Contents)
+                {
+                    switch (content)
+                    {
+                        case TextContent text when !string.IsNullOrEmpty(text.Text):
+                            var (cleanedText, leakedCalls) = LeakedToolCallParser.Process(text.Text, ref leakedPending);
+                            foreach (var leakedCall in leakedCalls)
+                            {
+                                yield return leakedCall;
+                                yield return new AgentStreamChunk.ToolResult(
+                                    leakedCall.ToolName,
+                                    ResultText: "[Format Error] Leaked native-XML tool call (rendered only).",
+                                    IsSuccess: false);
+                                await _trace.PublishAsync(new DecisionRecorded(
+                                    Decision: "tool.leaked",
+                                    Context: leakedCall.ToolName,
+                                    Outcome: "format-error",
+                                    DurationMs: 0), cancellationToken).ConfigureAwait(false);
+                            }
+                            foreach (var seg in ParseThinkSegments(cleanedText, ref inThink, tagBuf))
+                            {
+                                if (seg.IsReasoning)
+                                {
+                                    yield return new AgentStreamChunk.Reasoning(seg.Content);
+                                    await _trace.PublishAsync(new TextEmitted(seg.Content), cancellationToken).ConfigureAwait(false);
+                                }
+                                else
+                                {
+                                    yield return new AgentStreamChunk.Text(seg.Content);
+                                    await _trace.PublishAsync(new TextEmitted(seg.Content), cancellationToken).ConfigureAwait(false);
+                                }
+                            }
+                            break;
+                        case FunctionCallContent fc:
+                            var argsJson = JsonSerializer.Serialize(fc.Arguments);
+                            callMeta[fc.CallId] = (fc.Name, argsJson, Stopwatch.StartNew());
+                            yield return new AgentStreamChunk.ToolCall(fc.Name, argsJson);
+                            await _trace.PublishAsync(new ToolInvoking(fc.Name, argsJson), cancellationToken).ConfigureAwait(false);
+                            await _trace.PublishAsync(new DecisionRecorded(
+                                Decision: "tool.invoke",
+                                Context: $"{fc.Name}({TruncateArgs(argsJson, 50)})",
+                                Outcome: "called",
+                                DurationMs: 0), cancellationToken).ConfigureAwait(false);
+                            break;
+                        case FunctionResultContent fr:
+                            var (name, _, sw) = callMeta.TryGetValue(fr.CallId, out var meta)
+                                ? meta
+                                : ("(unknown)", "{}", Stopwatch.StartNew());
+                            sw.Stop();
+                            var elapsedMs = sw.ElapsedMilliseconds;
+                            var resultText = fr.Result switch
+                            {
+                                null => "(no result)",
+                                string s => s,
+                                System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.String => je.GetString() ?? "(empty)",
+                                _ => JsonSerializer.Serialize(fr.Result)
+                            };
+                            var isError = fr.Exception is not null;
+                            yield return new AgentStreamChunk.ToolResult(name, resultText, !isError);
+                            await _trace.PublishAsync(new ToolCompleted(name, isError, elapsedMs), cancellationToken).ConfigureAwait(false);
+                            await _trace.PublishAsync(new DecisionRecorded(
+                                Decision: "tool.completed",
+                                Context: name,
+                                Outcome: isError ? "error" : "success",
+                                DurationMs: (int)elapsedMs), cancellationToken).ConfigureAwait(false);
+                            break;
+                        case UsageContent usage:
+                            var details = usage.Details;
+                            var inTok = (int)(details?.InputTokenCount ?? 0);
+                            var outTok = (int)(details?.OutputTokenCount ?? 0);
+                            var totalTok = (int)(details?.TotalTokenCount ?? 0);
+                            yield return new AgentStreamChunk.Usage(inTok, outTok, totalTok);
+                            break;
+                        case ToolApprovalRequestContent approval when approval.ToolCall is FunctionCallContent fcContinue:
+                            _hasPendingInputRequest = true;
+                            _lastRequestId = approval.RequestId;
+                            await _trace.PublishAsync(new InputRequestEmitted(approval.RequestId, fcContinue.Name), cancellationToken).ConfigureAwait(false);
+                            yield return new AgentStreamChunk.InputRequest(
+                                approval.RequestId,
+                                fcContinue.Name,
+                                JsonSerializer.Serialize(fcContinue.Arguments, s_argsJsonOpts),
+                                approval);
+                            yield break;
+                    }
+                }
+            }
+            _hasPendingInputRequest = false;
+            var resolvedId = _lastRequestId ?? string.Empty;
+            _lastRequestId = null;
+            await _trace.PublishAsync(new InputRequestResolved(resolvedId, "completed"), cancellationToken).ConfigureAwait(false);
+            yield return new AgentStreamChunk.TurnComplete();
+        }
 
         // <think>...</think> 状态机:把一段 TextContent 文本拆成 (IsReasoning, Content) 序列
         //   跨 chunk 的半截标签靠 tagBuf 累积,前缀匹配失败时把已累积字符当普通文本吐回

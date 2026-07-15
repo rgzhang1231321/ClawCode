@@ -2,11 +2,13 @@ using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
 using ClawCode.Core.Memory;
 using ClawCode.Agents;
-using ClawCode.Agents.Memory;
 using ClawCode.Tests.TestHelpers;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Compaction;
 using Microsoft.Extensions.AI;
 using System.Reflection;
+
+#pragma warning disable MAAI001  // CompactionStrategy 系列标 [Experimental],测试断言需要直接引用类型
 
 namespace ClawCode.Tests.Agents
 {
@@ -416,81 +418,107 @@ namespace ClawCode.Tests.Agents
             Assert.NotNull(agent);
         }
 
-        // ============== Phase 22:maxTokens 装配透传 ==============
+
+        // ============== Phase 7+:MAF Compaction 装配 ==============
 
         [Fact]
-        public async Task Create_SummarizationLlm_传MaxTokens_Reducer持有MaxTokens()
+        public async Task Create_SummarizationLlm_传MaxTokens_挂SummarizationCompactionStrategy()
         {
-            // Phase 22 装配契约:Llm 档 + maxTokens=30000 透传到 LlmSummaryChatReducer._maxTokens
-            //   用反射穿透 ClawCode._innerAgent(private) → ChatClientAgent.ChatHistoryProvider(public)
-            //   → InMemoryChatHistoryProvider.ChatReducer(public) → LlmSummaryChatReducer
-            //   验证 reducer 是 LlmSummaryChatReducer 且 _maxTokens=30000(走 token 触发分支)
+            // Phase 7+ 契约:Llm 档 + maxTokens 非空 -> BuildCompactionStrategy 返 SummarizationCompactionStrategy
+            //   (maxTokens 用来构造 CompactionTriggers.TokensExceed(N),不暴露给 test)
             var chat = new FakeChatClient
             {
                 NextStreamingUpdates = new List<ChatResponseUpdate>
                 {
                     new(ChatRole.Assistant, "hi")
-                },
+                }
             };
             var factory = new AgentFactory(chat, new FakeFrameworkTrace(), new FakeApprovalCallback());
             var config = new AgentConfig { Id = AgentId.New(), Name = "llm-maxtokens-test" };
 
             await using var agent = factory.Create(config, memoryStore: null, summarization: SummarizationMode.Llm, maxTokens: 30000);
-            var reducer = ExtractLlmSummaryReducer(agent);
-            Assert.NotNull(reducer);
-            var maxTokensField = typeof(LlmSummaryChatReducer)
-                .GetField("_maxTokens", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(maxTokensField);
-            var maxTokensValue = (int?)maxTokensField!.GetValue(reducer);
-            Assert.Equal(30000, maxTokensValue);
+
+            var strategy = ExtractCompactionStrategy(agent);
+            Assert.NotNull(strategy);
+            Assert.IsType<SummarizationCompactionStrategy>(strategy);
         }
 
         [Fact]
-        public async Task Create_SummarizationLlm_不传MaxTokens_ReducerMaxTokens为null()
+        public async Task Create_SummarizationLlm_不传MaxTokens_挂SummarizationCompactionStrategy()
         {
-            // Phase 22 装配契约:Llm 档 + maxTokens=null 时,reducer 的 _maxTokens=null
-            //   走原 keepLastN 消息数触发逻辑(消息数 > keepLastN+1 才压缩)
+            // Phase 7+ 契约:Llm 档 + maxTokens=null -> 走 MessagesExceed(20) 兜底触发器
+            //   策略类型仍是 SummarizationCompactionStrategy(null 只是影响 trigger 选择)
             var chat = new FakeChatClient
             {
                 NextStreamingUpdates = new List<ChatResponseUpdate>
                 {
                     new(ChatRole.Assistant, "hi")
-                },
+                }
             };
             var factory = new AgentFactory(chat, new FakeFrameworkTrace(), new FakeApprovalCallback());
             var config = new AgentConfig { Id = AgentId.New(), Name = "llm-null-maxtokens-test" };
 
             await using var agent = factory.Create(config, memoryStore: null, summarization: SummarizationMode.Llm, maxTokens: null);
-            var reducer = ExtractLlmSummaryReducer(agent);
-            Assert.NotNull(reducer);
-            var maxTokensField = typeof(LlmSummaryChatReducer)
-                .GetField("_maxTokens", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(maxTokensField);
-            var maxTokensValue = (int?)maxTokensField!.GetValue(reducer);
-            Assert.Null(maxTokensValue);
+
+            var strategy = ExtractCompactionStrategy(agent);
+            Assert.NotNull(strategy);
+            Assert.IsType<SummarizationCompactionStrategy>(strategy);
         }
 
-        // Phase 22 测试辅助:从 IClawAgent(ClawCode)反射拿内部 LlmSummaryChatReducer
-        //   路径:ClawCode._innerAgent(private) → ChatClientAgent.ChatHistoryProvider(public)
-        //        → InMemoryChatHistoryProvider.ChatReducer(public) → LlmSummaryChatReducer
+        [Fact]
+        public async Task Create_SummarizationTruncate_挂TruncationCompactionStrategy()
+        {
+            // Phase 7+ 契约:Truncate 档 -> TruncationCompactionStrategy(MessagesExceed(40), minimumPreservedGroups=40)
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "hi")
+                }
+            };
+            var factory = new AgentFactory(chat, new FakeFrameworkTrace(), new FakeApprovalCallback());
+            var config = new AgentConfig { Id = AgentId.New(), Name = "truncate-strategy-test" };
+
+            await using var agent = factory.Create(config, memoryStore: null, summarization: SummarizationMode.Truncate);
+
+            var strategy = ExtractCompactionStrategy(agent);
+            Assert.NotNull(strategy);
+            Assert.IsType<TruncationCompactionStrategy>(strategy);
+        }
+
+        [Fact]
+        public async Task Create_SummarizationOff_不挂CompactionStrategy()
+        {
+            // Phase 7+ 契约:Off 档 -> BuildCompactionStrategy 返 null,ClawCode._compactionStrategy 字段为 null
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "hi")
+                }
+            };
+            var factory = new AgentFactory(chat, new FakeFrameworkTrace(), new FakeApprovalCallback());
+            var config = new AgentConfig { Id = AgentId.New(), Name = "off-strategy-test" };
+
+            await using var agent = factory.Create(config, memoryStore: null, summarization: SummarizationMode.Off);
+
+            var strategy = ExtractCompactionStrategy(agent);
+            Assert.Null(strategy);
+        }
+
+        // Phase 7+ 测试辅助:从 IClawAgent(ClawCode)反射拿内部 _compactionStrategy 字段
+        //   路径:ClawCode._compactionStrategy(private field, MAF CompactionStrategy 类型)
         //   用反射而不是给 ClawCode 加 InternalsVisibleTo 暴露字段
-        //   (生产代码不为测试让步;反射测试拿私有字段是常规做法,MAF 类型字段全 public 后两步无需反射)
+        //   (生产代码不为测试让步;反射测试拿私有字段是常规做法)
         //   注:用 agent.GetType() 而不是 typeof(ClawCode) —— 后者会跟命名空间 ClawCode 冲突
         //   (CS0118:ClawCode 是命名空间,但此处被当做类型)
-        private static LlmSummaryChatReducer? ExtractLlmSummaryReducer(IClawAgent agent)
+#pragma warning disable MAAI001
+        private static CompactionStrategy? ExtractCompactionStrategy(IClawAgent agent)
         {
-            // Step 1: ClawCode._innerAgent(private field) —— 拿到 ChatClientAgent 实例
-            var innerAgentField = agent.GetType()
-                .GetField("_innerAgent", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(innerAgentField);
-            var innerAgent = innerAgentField!.GetValue(agent);
-            if (innerAgent is not ChatClientAgent chatClientAgent) return null;
-
-            // Step 2: ChatClientAgent.ChatHistoryProvider(public property) —— 拿到 InMemoryChatHistoryProvider
-            if (chatClientAgent.ChatHistoryProvider is not InMemoryChatHistoryProvider inMemoryProvider) return null;
-
-            // Step 3: InMemoryChatHistoryProvider.ChatReducer(public property) —— 拿到 LlmSummaryChatReducer
-            return inMemoryProvider.ChatReducer as LlmSummaryChatReducer;
+            var field = agent.GetType().GetField("_compactionStrategy", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(field);
+            return field!.GetValue(agent) as CompactionStrategy;
         }
+#pragma warning restore MAAI001
     }
 }

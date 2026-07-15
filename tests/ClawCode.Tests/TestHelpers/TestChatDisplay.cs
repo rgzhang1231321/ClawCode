@@ -39,6 +39,9 @@ namespace ClawCode.Tests.TestHelpers
         //   在 RenderStreamingAsync override 内 lock 一次,避免与外层并发读 StreamedChunks 撞
         private readonly object _currentStreamLock = new();
         private List<AgentStreamChunk>? _currentStreamBuffer;
+        // Phase 5:测试桩自己持有 _lastPendingRequest / _pendingLock(基类的字段是 private,看不见)
+        private readonly object _pendingLock = new();
+        private AgentStreamChunk.InputRequest? _lastPendingRequest;
 
         // 喂输入的便捷方法:支持任意字符串数,逗号分隔
         public TestChatDisplay EnqueueInputs(params string[] inputs)
@@ -118,12 +121,52 @@ namespace ClawCode.Tests.TestHelpers
                         _currentStreamBuffer?.Add(chunk);
                     }
                     buf.Add(chunk);
+                    // Phase 5:遇到 InputRequest chunk 时缓存,供 ChatLoop 调 GetLastPendingInputRequestAsync 取
+                    //   行为跟 ChatDisplay 基类一致,但绕过 Spectre 渲染(测试不需要)
+                    if (chunk is AgentStreamChunk.InputRequest req)
+                    {
+                        lock (_pendingLock)
+                        {
+                            _lastPendingRequest = req;
+                        }
+                    }
                 }
             }
             finally
             {
                 lock (_currentStreamLock) _currentStreamBuffer = null;
             }
+        }
+
+        // 预排队的审批响应:测试控制"用户批准 / 拒绝"
+        //   队列按顺序消费,跟 Inputs 同款
+        public ConcurrentQueue<bool> ApprovalResponses { get; } = new();
+
+        // 喂响应的便捷方法:true=批准,false=拒绝
+        public TestChatDisplay EnqueueApprovals(params bool[] approved)
+        {
+            foreach (var a in approved) ApprovalResponses.Enqueue(a);
+            return this;
+        }
+
+        public override Task<AgentStreamChunk.InputRequest?> GetLastPendingInputRequestAsync(CancellationToken ct = default)
+        {
+            RenderCalls.Enqueue(("GetLastPendingInputRequestAsync", null));
+            lock (_pendingLock)
+            {
+                return Task.FromResult(_lastPendingRequest);
+            }
+        }
+
+        public override Task<AIContent> ReadApprovalAsync(
+            AgentStreamChunk.InputRequest req,
+            CancellationToken ct = default)
+        {
+            RenderCalls.Enqueue(("ReadApprovalAsync", req.ToolName));
+            // 测试预排队:取队首 true=批准,false=拒绝;取空时默认拒绝(安全)
+            var approved = ApprovalResponses.TryDequeue(out var a) ? a : false;
+            var response = req.Source.CreateResponse(approved, approved ? null : "test denied");
+            return Task.FromResult<AIContent>(response);
         }
     }
 }

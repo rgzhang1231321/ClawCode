@@ -46,7 +46,7 @@ namespace ClawCode.Tests.Tui
 
         // 共享构造: FakeChatClient + Fake trace/approval + 真实 AgentFactory
         //   AgentConfig.Workspace 不影响单测(无文件工具注册),Tools 空列表(测试 1/3/4/5)
-        //   测试 2 单独用含 ReadFile 工具的 config
+        //   测试 2 单独用含 Read 工具的 config
         private static (TestChatDisplay display, FakeChatClient chat, FakeFrameworkTrace trace,
                         AgentFactory factory, AgentConfig config, SessionStore sessionStore)
             BuildHarness(FakeChatClient chat, IReadOnlyList<AIFunction>? tools = null)
@@ -139,19 +139,19 @@ namespace ClawCode.Tests.Tui
         [Fact]
         public async Task ChatLoop_工具调用_完成两轮()
         {
-            // 注册一个真实工具(名为 ReadFile)—— MAF FunctionInvocation middleware 找得到它
+            // 注册一个真实工具(名为 Read)—— MAF FunctionInvocation middleware 找得到它
             //   → 实际执行 → result "ok" → 自动注入 FunctionResultContent(callId="call-1")
             //   → MAF 重新调 LLM(走 streaming)→ Round 2 拿到 text
             //   这覆盖了 ClawCode.SendAsync 里 FunctionCallContent → ToolCall chunk、
             //   FunctionResultContent → ToolResult chunk(callMeta 配对)的完整路径
             AIFunction readFileTool = AIFunctionFactory.Create(
                 (string path) => $"<<contents of {path}>>",
-                "ReadFile",
+                "Read",
                 "Read a file's contents (test fake)");
 
             var chat = new FakeChatClient
             {
-                // Round 1 streaming: LLM 决定调 ReadFile
+                // Round 1 streaming: LLM 决定调 Read
                 Responses = new Queue<List<ChatResponseUpdate>>(new[]
                 {
                     new List<ChatResponseUpdate>
@@ -160,7 +160,7 @@ namespace ClawCode.Tests.Tui
                         {
                             new FunctionCallContent(
                                 "call-1",
-                                "ReadFile",
+                                "Read",
                                 new Dictionary<string, object?> { ["path"] = "/tmp/ROADMAP.md" })
                         })
                     },
@@ -184,20 +184,20 @@ namespace ClawCode.Tests.Tui
 
             await RunAndDispose(loop);
 
-            // 1) 流式 chunks:ToolCall(ReadFile) → ToolResult(ReadFile) → Text("已读取文件内容")
+            // 1) 流式 chunks:ToolCall(Read) → ToolResult(Read) → Text("已读取文件内容")
             var allChunks = display.StreamedChunks.SelectMany(s => s).ToList();
             var toolCalls = allChunks.OfType<AgentStreamChunk.ToolCall>().ToList();
             var toolResults = allChunks.OfType<AgentStreamChunk.ToolResult>().ToList();
             var texts = allChunks.OfType<AgentStreamChunk.Text>().ToList();
 
             Assert.NotEmpty(toolCalls);
-            Assert.Equal("ReadFile", toolCalls[0].ToolName);
+            Assert.Equal("Read", toolCalls[0].ToolName);
             Assert.Contains("/tmp/ROADMAP.md", toolCalls[0].ArgumentsJson);
 
             // 真实工具被调用 → ToolResult 配对(callMeta callId="call-1" 命中)
             //   IsSuccess 看 fr.Exception 状态:有真实工具 + 成功调用 → 通常 IsSuccess=true
             Assert.NotEmpty(toolResults);
-            Assert.Equal("ReadFile", toolResults[0].ToolName);
+            Assert.Equal("Read", toolResults[0].ToolName);
             Assert.Contains("ROADMAP", toolResults[0].ResultText);   // 真实结果里含 "ROADMAP"
 
             // 第二轮文本
@@ -206,8 +206,8 @@ namespace ClawCode.Tests.Tui
 
             // 2) Trace 事件:ToolInvoking + ToolCompleted 都发了,顺序对(Invoking 早于 Completed)
             var events = trace.ReadAllPublished();
-            var invokingIdx = events.FindIndex(e => e is FrameworkEvent.ToolInvoking ti && ti.ToolName == "ReadFile");
-            var completedIdx = events.FindIndex(e => e is FrameworkEvent.ToolCompleted tc && tc.ToolName == "ReadFile");
+            var invokingIdx = events.FindIndex(e => e is FrameworkEvent.ToolInvoking ti && ti.ToolName == "Read");
+            var completedIdx = events.FindIndex(e => e is FrameworkEvent.ToolCompleted tc && tc.ToolName == "Read");
             Assert.True(invokingIdx >= 0, "期望 ToolInvoking 事件被 publish");
             Assert.True(completedIdx >= 0, "期望 ToolCompleted 事件被 publish");
             Assert.True(invokingIdx < completedIdx,

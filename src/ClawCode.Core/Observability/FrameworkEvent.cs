@@ -33,6 +33,24 @@ namespace ClawCode.Core.Observability
             : FrameworkEvent(DateTimeOffset.UtcNow);
 
         /// <summary>
+        /// agent 流出 <see cref="ClawCode.Core.Models.AgentStreamChunk.InputRequest"/> chunk,挂起等待用户响应。
+        /// 跟 <see cref="AwaitingApproval"/> 的区别:AwaitingApproval 是同步 callback 审批(IFrameworkApprovalCallback);
+        ///   InputRequestEmitted 是 MAF ToolApprovalAgent 流式挂起-恢复模型的信号。
+        /// </summary>
+        /// <param name="RequestId">MAF ToolApprovalRequestContent.RequestId,跨 /resume 持久化,关联 request/response 对</param>
+        /// <param name="ToolName">工具名</param>
+        public sealed record InputRequestEmitted(string RequestId, string ToolName)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// 用户对 <see cref="InputRequestEmitted"/> 的响应已收到,agent 恢复执行。
+        /// </summary>
+        /// <param name="RequestId">关联的 RequestId</param>
+        /// <param name="Outcome">approved / rejected / auto-denied(policy.Deny 自动拒绝,不问用户)</param>
+        public sealed record InputRequestResolved(string RequestId, string Outcome)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
         /// 决策记录 —— Phase C 引入。代表 ClawCode 在某个关键节点"做了一个决定"。
         /// 跟 ToolInvoking/ToolCompleted 的区别:ToolInvoking 是"模型决定调工具"(LLM 层决策),
         ///   DecisionRecorded 是"框架内部决策"(policy 评估 / 审批放行 / 工具执行结果 等);

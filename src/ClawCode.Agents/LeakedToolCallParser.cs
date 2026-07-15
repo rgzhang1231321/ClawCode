@@ -256,7 +256,7 @@ namespace ClawCode.Agents
                 var name = m.Groups["name"].Value;
                 var body = m.Groups["body"].Value;
                 var args = ParseParameters(body);
-                calls.Add(new AgentStreamChunk.ToolCall(name, JsonSerializer.Serialize(args)));
+                calls.Add(new AgentStreamChunk.ToolCall(name, JsonSerializer.Serialize(args, ClawCode.s_argsJsonOpts)));
                 MarkRange(masked, m.Index, m.Length);
             }
         }
@@ -284,7 +284,7 @@ namespace ClawCode.Agents
                     // JSON 解析失败(可能 StripWrappers 把 ][ 剥掉破了结构)→ 整段作为 _raw 保留
                     args = new Dictionary<string, object?> { ["_raw"] = body };
                 }
-                calls.Add(new AgentStreamChunk.ToolCall(name, JsonSerializer.Serialize(args)));
+                calls.Add(new AgentStreamChunk.ToolCall(name, JsonSerializer.Serialize(args, ClawCode.s_argsJsonOpts)));
                 MarkRange(masked, m.Index, m.Length);
             }
         }

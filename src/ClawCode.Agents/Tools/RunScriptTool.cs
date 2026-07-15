@@ -143,19 +143,9 @@ namespace ClawCode.Agents.Tools
             // (5) 读脚本前几行作为预览
             var preview = ReadPreview(resolvedPath);
 
-            // (6) 弹审批 —— 始终要求用户确认(脚本是 LLM 生成的,每次执行都需要)
-            if (_approval is null)
-            {
-                return $"[Blocked] runscript: {interpreter} \"{scriptPath}\" {FormatArgsForDisplay(sanitizedArgs)} — approval required but no callback registered";
-            }
+            // (6) Phase 4:始终弹审批已迁到 ToolApprovalAgent —— 脚本是 LLM 生成的,
+            //   每次执行都需要 approval(AutoApprovalRule 默认 Ask → ToolApprovalRequestContent)
             var displayCommand = $"{interpreter} \"{resolvedPath}\" {FormatArgsForDisplay(sanitizedArgs)}";
-            var displayStr = $"{displayCommand}\n--- preview (first {_previewLines} lines) ---\n{preview}";
-            var approved = await _approval.RequestApprovalAsync("RunScript", displayStr, cancellationToken).ConfigureAwait(false);
-            if (!approved)
-            {
-                return $"[Blocked] runscript: {displayCommand} — user denied approval";
-            }
-
             // (7) 超时 clamp
             var timeout = Math.Clamp(timeoutMs ?? _defaultTimeoutMs, MinTimeoutMs, _maxTimeoutMs);
 
@@ -168,10 +158,19 @@ namespace ClawCode.Agents.Tools
             // 工作目录走 resolver 而不是 TrimEnd(_paths.WorkspaceRoot):
             //   驱动盘根路径(如 D:\)TrimEnd('\\') 会得到 "D:",不是有效 cwd
             var workingDir = _paths.ResolveDirectoryPath(null).Path;
+            // 按 interpreter 类型构造 env:python* 需要 PYTHONIOENCODING/PYTHONUTF8(否则 Windows 默认 OEM codepage)
+            //   node 16+ / pwsh 7+ 默认 UTF-8 不需要 env;pwsh 仍走 PowerShellTool 同款 [Console]::OutputEncoding 路线
+            var env = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (interpreter.StartsWith("python", StringComparison.OrdinalIgnoreCase))
+            {
+                env["PYTHONIOENCODING"] = "utf-8";
+                env["PYTHONUTF8"] = "1";
+            }
             var spec = new ProcessSpec(
                 FileName: interpreter,
                 Arguments: argList,
-                WorkingDirectory: workingDir);
+                WorkingDirectory: workingDir,
+                Environment: env.Count > 0 ? env : null);
 
             ProcessResult result;
             try

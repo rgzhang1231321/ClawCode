@@ -46,7 +46,7 @@ namespace ClawCode.Tests.Tui
         }
 
         // 共享构造: FakeChatClient + Fake trace/approval + 真实 AgentFactory
-        //   Tools 由各测试自己注入(ReadFile/Glob/Grep/Task/SensitivePathMatcher 等)
+        //   Tools 由各测试自己注入(Read/Glob/Grep/Task/SensitivePathMatcher 等)
         private static (TestChatDisplay display, FakeChatClient chat, FakeFrameworkTrace trace,
                         AgentFactory factory, AgentConfig config, SessionStore sessionStore)
             BuildHarness(FakeChatClient chat, IReadOnlyList<AIFunction>? tools = null,
@@ -97,7 +97,7 @@ namespace ClawCode.Tests.Tui
             //   会按 callId 找工具执行 → result → 注入 FunctionResultContent
             AIFunction readFileTool = AIFunctionFactory.Create(
                 (string path) => $"<<contents of {path}>>",
-                "ReadFile", "Read a file (test fake)");
+                "Read", "Read a file (test fake)");
             AIFunction globTool = AIFunctionFactory.Create(
                 (string pattern) => $"Found 2 files matching '{pattern}':\nA.cs\nB.cs",
                 "Glob", "Glob files (test fake)");
@@ -109,13 +109,13 @@ namespace ClawCode.Tests.Tui
             {
                 Responses = new Queue<List<ChatResponseUpdate>>(new[]
                 {
-                    // Round 1:FunctionCall(ReadFile) → ToolResult → 收口
+                    // Round 1:FunctionCall(Read) → ToolResult → 收口
                     new List<ChatResponseUpdate>
                     {
                         new(ChatRole.Assistant, new AIContent[]
                         {
                             new FunctionCallContent(
-                                "call-read-1", "ReadFile",
+                                "call-read-1", "Read",
                                 new Dictionary<string, object?> { ["path"] = "/tmp/A.cs" })
                         })
                     },
@@ -172,14 +172,14 @@ namespace ClawCode.Tests.Tui
             Assert.True(toolCompletedNames.Count >= 3, $"期望 ToolCompleted >= 3,实际 {toolCompletedNames.Count}");
 
             // 关键断言:三个工具都出现过
-            Assert.Contains("ReadFile", toolInvokingNames);
+            Assert.Contains("Read", toolInvokingNames);
             Assert.Contains("Glob", toolInvokingNames);
             Assert.Contains("Grep", toolInvokingNames);
             // 顺序:Read 在 Glob 之前,Glob 在 Grep 之前
-            var readIdx = toolInvokingNames.IndexOf("ReadFile");
+            var readIdx = toolInvokingNames.IndexOf("Read");
             var globIdx = toolInvokingNames.IndexOf("Glob");
             var grepIdx = toolInvokingNames.IndexOf("Grep");
-            Assert.True(readIdx < globIdx, $"ReadFile 应早于 Glob(实际 read={readIdx} glob={globIdx})");
+            Assert.True(readIdx < globIdx, $"Read 应早于 Glob(实际 read={readIdx} glob={globIdx})");
             Assert.True(globIdx < grepIdx, $"Glob 应早于 Grep(实际 glob={globIdx} grep={grepIdx})");
 
             // 2) ChatDisplay 流式 chunk:3 对 ToolCall/ToolResult
@@ -191,10 +191,10 @@ namespace ClawCode.Tests.Tui
             Assert.True(toolCalls.Count >= 3, $"期望 ToolCall chunks >= 3,实际 {toolCalls.Count}");
             Assert.True(toolResults.Count >= 3, $"期望 ToolResult chunks >= 3,实际 {toolResults.Count}");
             // 三个工具都至少出现一次
-            Assert.Contains(toolCalls, tc => tc.ToolName == "ReadFile");
+            Assert.Contains(toolCalls, tc => tc.ToolName == "Read");
             Assert.Contains(toolCalls, tc => tc.ToolName == "Glob");
             Assert.Contains(toolCalls, tc => tc.ToolName == "Grep");
-            Assert.Contains(toolResults, tr => tr.ToolName == "ReadFile" && tr.IsSuccess);
+            Assert.Contains(toolResults, tr => tr.ToolName == "Read" && tr.IsSuccess);
             Assert.Contains(toolResults, tr => tr.ToolName == "Glob" && tr.IsSuccess);
             Assert.Contains(toolResults, tr => tr.ToolName == "Grep" && tr.IsSuccess);
 
@@ -224,19 +224,19 @@ namespace ClawCode.Tests.Tui
                     approval: approval,
                     strictMode: false,                   // 非严格:命中走 approval 而不是抛
                     sensitivePaths: sensitiveMatcher).ReadFileAsync,
-                "ReadFile", "Read a file (test fake)");
+                "Read", "Read a file (test fake)");
 
             var chat = new FakeChatClient
             {
                 Responses = new Queue<List<ChatResponseUpdate>>(new[]
                 {
-                    // Round 1:FunctionCall(ReadFile 走 sensitive 路径) → 拒绝 → 收口
+                    // Round 1:FunctionCall(Read 走 sensitive 路径) → 拒绝 → 收口
                     new List<ChatResponseUpdate>
                     {
                         new(ChatRole.Assistant, new AIContent[]
                         {
                             new FunctionCallContent(
-                                "call-sens-1", "ReadFile",
+                                "call-sens-1", "Read",
                                 new Dictionary<string, object?> { ["path"] = "/root/.ssh/id_rsa" })
                         })
                     },
@@ -273,7 +273,7 @@ namespace ClawCode.Tests.Tui
             var allChunks = display.StreamedChunks.SelectMany(s => s).ToList();
             var toolResults = allChunks.OfType<AgentStreamChunk.ToolResult>().ToList();
             Assert.NotEmpty(toolResults);
-            Assert.Equal("ReadFile", toolResults[0].ToolName);
+            Assert.Equal("Read", toolResults[0].ToolName);
             Assert.True(
                 toolResults[0].ResultText.Contains("[Access Denied]")
                 || toolResults[0].ResultText.Contains("[Permission Denied]"),
@@ -291,9 +291,9 @@ namespace ClawCode.Tests.Tui
 
         // =====================================================================
         // Test 3: Subagent 调用链 —— 主 Task 嵌套 Read
-        //   tools = [ReadFileTool, TaskTool]
-        //   TaskTool 内部用同一 FakeChatClient 共享 Scripts 队列
-        //   验证: Trace 含 2 个 ToolInvoking(Task + ReadFile) + 主 agent 收到子 agent 摘要
+        //   tools = [ReadFileTool, SubagentTool]
+        //   SubagentTool 内部用同一 FakeChatClient 共享 Scripts 队列
+        //   验证: Trace 含 2 个 ToolInvoking(Task + Read) + 主 agent 收到子 agent 摘要
         // =====================================================================
         [Fact]
         public async Task ChatLoop_Subagent调用链_主Task嵌套Read()
@@ -307,9 +307,9 @@ namespace ClawCode.Tests.Tui
             {
                 AIFunction readFileTool = AIFunctionFactory.Create(
                     new ReadFileTool(workspaceRoot: null).ReadFileAsync,
-                    "ReadFile", "Read a file (test fake)");
+                    "Read", "Read a file (test fake)");
 
-                // SubagentFactory + TaskTool —— 共享 FakeChatClient
+                // SubagentFactory + SubagentTool —— 共享 FakeChatClient
                 //   SubagentFactory.CreateReadOnlySubagent 内部用 IChatClient,
                 //   传同一个 chat client → 主 agent 和子 agent 都走同一个 ScriptedResponses 队列
                 //
@@ -328,7 +328,7 @@ namespace ClawCode.Tests.Tui
                             new(ChatRole.Assistant, new AIContent[]
                             {
                                 new FunctionCallContent(
-                                    "call-task-1", "Task",
+                                    "call-subagent-1", "Subagent",
                                     new Dictionary<string, object?>
                                     {
                                         ["description"] = "explore",
@@ -342,13 +342,13 @@ namespace ClawCode.Tests.Tui
                             new(ChatRole.Assistant, "Subagent says: 项目包含 Phase 1-22 内容,已完成 21 阶段")
                         }
                     }),
-                    // 子 agent 走 non-streaming:round 1 调 ReadFile
+                    // 子 agent 走 non-streaming:round 1 调 Read
                     NonStreamingResponses = new Queue<ChatResponse>(new[]
                     {
                         new ChatResponse(new ChatMessage(ChatRole.Assistant, new AIContent[]
                         {
                             new FunctionCallContent(
-                                "sub-read-1", "ReadFile",
+                                "sub-read-1", "Read",
                                 new Dictionary<string, object?> { ["path"] = tempFile })
                         })),
                         // 子 agent round 2:工具结果回来后,子 agent 出摘要
@@ -365,23 +365,23 @@ namespace ClawCode.Tests.Tui
                 {
                     Id = AgentId.New(),
                     Name = "subagent-test-agent",
-                    Tools = Array.Empty<AIFunction>()  // 主 agent 没有 ReadFile 工具,只有 Task 工具
+                    Tools = Array.Empty<AIFunction>()  // 主 agent 没有 Read 工具,只有 Task 工具
                 };
                 var sessionStore = new SessionStore(NewTempDir(), maxSaved: 5);
 
                 // SubagentFactory 用同一个 chat client
                 var subagentFactory = new SubagentFactory(chat, trace);
-                var taskTool = TaskTool.Create(subagentFactory, TimeSpan.FromSeconds(30));
+                var subagentTool = SubagentTool.Create(subagentFactory, TimeSpan.FromSeconds(30));
 
-                // 主 agent 工具集 = [Task] + 子 agent 自己的 ReadFile(子 agent 通过 SubagentFactory 注入)
-                //   但 TaskTool 内部 CreateReadOnlySubagent 走自己的白名单(Read/Glob/Grep/Explore)
-                //   → 子 agent 自动有 ReadFile,不需要在主 agent 工具集里塞
+                // 主 agent 工具集 = [Task] + 子 agent 自己的 Read(子 agent 通过 SubagentFactory 注入)
+                //   但 SubagentTool 内部 CreateReadOnlySubagent 走自己的白名单(Read/Glob/Grep/Explore)
+                //   → 子 agent 自动有 Read,不需要在主 agent 工具集里塞
                 //   这里主 agent 只放 Task 工具
                 config = new AgentConfig
                 {
                     Id = config.Id,
                     Name = config.Name,
-                    Tools = new[] { taskTool },
+                    Tools = new[] { subagentTool },
                     WorkspaceRoot = config.WorkspaceRoot,
                     SystemInstruction = config.SystemInstruction,
                     Workspace = config.Workspace,
@@ -398,17 +398,17 @@ namespace ClawCode.Tests.Tui
                 await RunAndDispose(loop);
 
                 // 1) Trace 含 2 类 ToolInvoking:
-                //   - "Task" 由主 agent 调出(ClawCode.cs 看到 fc 名字是 "Task" → ToolInvoking "Task")
+                //   - "Subagent" 由主 agent 调出(ClawCode.cs 看到 fc 名字是 "Subagent" → ToolInvoking "Subagent")
                 //   - "Subagent" 由 SubagentHandle 内部 publish(子 agent 启动时)
                 //   注意:子 agent 内部 MAF FunctionInvocation middleware 走自己 chat client pipeline,
-                //   不会经过 ClawCode.cs,所以 "ReadFile" ToolInvoking 不会被 trace 捕获
+                //   不会经过 ClawCode.cs,所以 "Read" ToolInvoking 不会被 trace 捕获
                 var events = trace.ReadAllPublished();
-                var taskInvokingCount = events.OfType<FrameworkEvent.ToolInvoking>()
-                    .Count(ti => ti.ToolName == "Task");
-                var subagentInvokingCount = events.OfType<FrameworkEvent.ToolInvoking>()
+                var subagentFromMainCount = events.OfType<FrameworkEvent.ToolInvoking>()
                     .Count(ti => ti.ToolName == "Subagent");
-                Assert.True(taskInvokingCount >= 1, $"期望 Task ToolInvoking >= 1,实际 {taskInvokingCount}");
-                Assert.True(subagentInvokingCount >= 1, $"期望 Subagent ToolInvoking >= 1,实际 {subagentInvokingCount}");
+                var subagentHandleCount = events.OfType<FrameworkEvent.ToolInvoking>()
+                    .Count(ti => ti.ToolName == "Subagent");
+                Assert.True(subagentFromMainCount >= 2, $"期望 Subagent ToolInvoking >= 2(主 agent + 子 agent handle),实际 {subagentFromMainCount}");
+                Assert.True(subagentHandleCount >= 2, $"期望 Subagent ToolInvoking >= 2,实际 {subagentHandleCount}");
 
                 // 2) 主 agent 收到的最终回复含子 agent 摘要透传("Phase" 关键词)
                 var allChunks = display.StreamedChunks.SelectMany(s => s).ToList();
@@ -514,9 +514,9 @@ namespace ClawCode.Tests.Tui
 
         // =====================================================================
         // Test 5: Leaked ToolCall 走兜底解析器
-        //   FakeChatClient streaming 推 <invoke name="ReadFile"><path>x</path></invoke> 包装在 <]minimax[> 里
+        //   FakeChatClient streaming 推 <invoke name="Read"><path>x</path></invoke> 包装在 <]minimax[> 里
         //   验证:
-        //   - ChatDisplay 收到 ToolCall chunk (name=ReadFile)
+        //   - ChatDisplay 收到 ToolCall chunk (name=Read)
         //   - user 看到的文本里**不包含** "<]minimax[>" 或 "<invoke"
         //   - 第 2 round LLM 看到 ToolResult 失败反馈
         // =====================================================================
@@ -531,7 +531,7 @@ namespace ClawCode.Tests.Tui
                     new List<ChatResponseUpdate>
                     {
                         new(ChatRole.Assistant,
-                            "<]minimax[><invoke name=\"ReadFile\"><path>x</path></invoke><]minimax[>")
+                            "<]minimax[><invoke name=\"Read\"><path>x</path></invoke><]minimax[>")
                     },
                     // Round 2:retry 后,模型转用 OpenAI tool_calls 协议(空工具集 → 报 unknown tool)
                     new List<ChatResponseUpdate>
@@ -551,18 +551,18 @@ namespace ClawCode.Tests.Tui
 
             await RunAndDispose(loop);
 
-            // 1) ChatDisplay 收到 ToolCall chunk (name=ReadFile, argsJson 含 path=x)
+            // 1) ChatDisplay 收到 ToolCall chunk (name=Read, argsJson 含 path=x)
             var allChunks = display.StreamedChunks.SelectMany(s => s).ToList();
             var toolCalls = allChunks.OfType<AgentStreamChunk.ToolCall>().ToList();
             Assert.NotEmpty(toolCalls);
-            Assert.Contains(toolCalls, tc => tc.ToolName == "ReadFile");
-            var readCall = toolCalls.First(tc => tc.ToolName == "ReadFile");
+            Assert.Contains(toolCalls, tc => tc.ToolName == "Read");
+            var readCall = toolCalls.First(tc => tc.ToolName == "Read");
             Assert.Contains("path", readCall.ArgumentsJson);
             Assert.Contains("x", readCall.ArgumentsJson);
 
             // 2) 配对 ToolResult 失败 + AutoRetry 提示
             var toolResults = allChunks.OfType<AgentStreamChunk.ToolResult>().ToList();
-            var failedResult = toolResults.FirstOrDefault(tr => tr.ToolName == "ReadFile" && !tr.IsSuccess);
+            var failedResult = toolResults.FirstOrDefault(tr => tr.ToolName == "Read" && !tr.IsSuccess);
             Assert.NotNull(failedResult);
             Assert.Contains("Format Error", failedResult!.ResultText);
             Assert.NotEmpty(allChunks.OfType<AgentStreamChunk.AutoRetry>().ToList());
@@ -606,19 +606,19 @@ namespace ClawCode.Tests.Tui
             // ===== Phase A:ChatLoop1 跑一轮 user msg + 工具调用 + /exit =====
             AIFunction readFileTool = AIFunctionFactory.Create(
                 (string path) => $"<<contents of {path}>>",
-                "ReadFile", "Read a file (test fake)");
+                "Read", "Read a file (test fake)");
 
             var chat1 = new FakeChatClient
             {
                 Responses = new Queue<List<ChatResponseUpdate>>(new[]
                 {
-                    // Round 1:FunctionCall(ReadFile) → ToolResult
+                    // Round 1:FunctionCall(Read) → ToolResult
                     new List<ChatResponseUpdate>
                     {
                         new(ChatRole.Assistant, new AIContent[]
                         {
                             new FunctionCallContent(
-                                "call-rt-1", "ReadFile",
+                                "call-rt-1", "Read",
                                 new Dictionary<string, object?> { ["path"] = "/tmp/round-trip.md" })
                         })
                     },
@@ -710,7 +710,7 @@ namespace ClawCode.Tests.Tui
                 .ToList();
             Assert.Contains(allAssistantTexts, t => t.Contains("File read successfully"));
 
-            // 3) 关键 round-trip 契约:Phase A 的 ReadFile 工具调用痕迹必须在 Phase B 第 1 round 可见
+            // 3) 关键 round-trip 契约:Phase A 的 Read 工具调用痕迹必须在 Phase B 第 1 round 可见
             //   FunctionCallContent 不在 .Text 里,但在 Contents 序列化时会出现 "callId" 字段
             //   FunctionResultContent 同理 —— Result 序列化为结果对象
             //   MAF InMemoryChatHistoryProvider 把它们存在消息 Contents 里(还原时按 JSON 反序列化)

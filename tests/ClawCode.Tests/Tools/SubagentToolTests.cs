@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 namespace ClawCode.Tests.Tools
 {
     /// <summary>
-    /// TaskTool 单元测试 —— 验证主 agent 调 Task(description, prompt) 时:
+    /// SubagentTool 单元测试 —— 验证主 agent 调 Task(description, prompt) 时:
     ///   1) 成功路径:返 "[Subagent: {desc}]\n[Iterations: N, Elapsed: Xms]\n\n{digest}"
     ///   2) header 含 [Subagent: ...] 前缀
     ///   3) header 含 Iterations / Elapsed 元数据(让主 agent 算代价)
@@ -19,7 +19,7 @@ namespace ClawCode.Tests.Tools
     ///   6) 取消透传:外部 ct 取消 → 异常路径走 cancellation,返 [Failed] (具体 message 由 SubagentHandle 决定)
     /// 用 FakeChatClient / ThrowingFakeChatClient 替代真实 LLM,无网络依赖。
     /// </summary>
-    public class TaskToolTests
+    public class SubagentToolTests
     {
         // ============================================================================
         // 1) 成功路径
@@ -32,7 +32,7 @@ namespace ClawCode.Tests.Tools
                 NextResponse = new ChatResponse(new ChatMessage(ChatRole.Assistant, "Found 3 TODO comments"))
             };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentTool(factory, TimeSpan.FromSeconds(60));
 
             var result = await tool.RunSubagentAsync("find TODO comments", "search for TODO");
 
@@ -53,7 +53,7 @@ namespace ClawCode.Tests.Tools
                 NextResponse = new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"))
             };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentTool(factory, TimeSpan.FromSeconds(60));
 
             var result = await tool.RunSubagentAsync("test", "do something");
 
@@ -68,7 +68,7 @@ namespace ClawCode.Tests.Tools
         [Fact]
         public async Task RunSubagent_调工具_结果含Iterations大于0()
         {
-            // 第一轮:Assistant 调 ReadFile → 第二轮:Assistant 出最终文本 → Iterations=1
+            // 第一轮:Assistant 调 Read → 第二轮:Assistant 出最终文本 → Iterations=1
             var testFile = System.IO.Path.Combine(
                 System.IO.Path.GetTempPath(),
                 "clawcode_tasktool_" + Guid.NewGuid().ToString("N") + ".txt");
@@ -81,7 +81,7 @@ namespace ClawCode.Tests.Tools
                     {
                         new ChatResponse(new ChatMessage(ChatRole.Assistant, new List<AIContent>
                         {
-                            new FunctionCallContent("call-1", "ReadFile", new Dictionary<string, object?>
+                            new FunctionCallContent("call-1", "Read", new Dictionary<string, object?>
                             {
                                 ["path"] = testFile
                             })
@@ -90,7 +90,7 @@ namespace ClawCode.Tests.Tools
                     })
                 };
                 var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-                var tool = new TaskTool(factory, TimeSpan.FromSeconds(60));
+                var tool = new SubagentTool(factory, TimeSpan.FromSeconds(60));
 
                 var result = await tool.RunSubagentAsync("read file", "read the file");
 
@@ -115,7 +115,7 @@ namespace ClawCode.Tests.Tools
                 NextResponse = new ChatResponse(new ChatMessage(ChatRole.Assistant, "should not be called"))
             };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskTool(factory);
+            var tool = new SubagentTool(factory);
 
             var result = await tool.RunSubagentAsync("", "some prompt");
 
@@ -133,7 +133,7 @@ namespace ClawCode.Tests.Tools
                 NextResponse = new ChatResponse(new ChatMessage(ChatRole.Assistant, "should not be called"))
             };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskTool(factory);
+            var tool = new SubagentTool(factory);
 
             var result = await tool.RunSubagentAsync("valid desc", "   ");
 
@@ -143,19 +143,19 @@ namespace ClawCode.Tests.Tools
         }
 
         // ============================================================================
-        // 4) 子 agent 失败(LLM 抛)→ header 标 [Failed] + TaskTool 不 throw 异常
+        // 4) 子 agent 失败(LLM 抛)→ header 标 [Failed] + SubagentTool 不 throw 异常
         // ============================================================================
         [Fact]
         public async Task RunSubagent_子Agent失败_结果含Failed标记且工具不Throw()
         {
             // ThrowingFakeChatClient 永远抛 → SubagentHandle 兜底返 Success=false →
-            // TaskTool 用失败 header 拼 [Failed] 标记 + SubagentHandle 提供的 [Subagent failed: ...] digest
+            // SubagentTool 用失败 header 拼 [Failed] 标记 + SubagentHandle 提供的 [Subagent failed: ...] digest
             var chat = new ThrowingFakeChatClient
             {
                 ExceptionToThrow = new InvalidOperationException("simulated LLM error")
             };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentTool(factory, TimeSpan.FromSeconds(60));
 
             // 不应该 throw —— 返字符串
             var result = await tool.RunSubagentAsync("test", "do something");
@@ -175,7 +175,7 @@ namespace ClawCode.Tests.Tools
         {
             var chat = new BlockingFakeChatClient { BlockUntilCancelled = true };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentTool(factory, TimeSpan.FromSeconds(60));
             using var cts = new CancellationTokenSource();
             cts.Cancel();
 

@@ -11,21 +11,21 @@ using System.Threading.Tasks;
 namespace ClawCode.Agents.Tools
 {
     /// <summary>
-    /// Task 工具 —— 主 agent 用来"调一个隔离子 agent"的入口。
+    /// Subagent 工具 —— 主 agent 用来"调一个隔离子 agent"的入口。
     /// 主 agent 传 description(日志/UI 显示用) + prompt(子 agent 收到的完整指令),
     /// 我们构造一个只读子 agent 跑 prompt,把结果拼成字符串返回。
     /// </summary>
     /// <remarks>
-    /// 工具名 = "Task" —— 走 M.E.AI 命名约定:AIFunctionFactory.Create 绑定到实例方法时,
-    ///   工具名取方法名去 "Async" 后缀(我们的方法名是 RunSubagentAsync → "Task" 是错误!)。
+    /// 工具名 = "Subagent" —— 走 M.E.AI 命名约定:AIFunctionFactory.Create 绑定到实例方法时,
+    ///   工具名取方法名去 "Async" 后缀(我们的方法名是 RunSubagentAsync → "Subagent" 是错误!)。
     ///   实际:看 Phase 19 WriteFileTool 行为,M.E.AI 默认用方法名作工具名 —— "RunSubagentAsync" 去掉 Async 后缀就是 "RunSubagent"。
-    ///   但**用户要求**工具名是 "Task"(跟 Claude Code 工具约定一致),所以显式传 name: "Task" 给 AIFunctionFactory.Create。
-    ///   不传 name → 默认是 "RunSubagent" (去 Async 后缀) —— 这会让 LLM 看不到 Task 工具。
+    ///   但**用户要求**工具名是 "Subagent"(跟 Claude Code 工具约定一致),所以显式传 name: "Subagent" 给 AIFunctionFactory.Create。
+    ///   不传 name → 默认是 "RunSubagent" (去 Async 后缀) —— 这会让 LLM 看不到 Subagent 工具。
     ///
     /// 不在 Core 依赖:
-    ///   TaskTool 引用 SubagentFactory(Agents),引用 Core.Subagent(只用 ISubagentHandle/SubagentResult)
+    ///   SubagentTool 引用 SubagentFactory(Agents),引用 Core.Subagent(只用 ISubagentHandle/SubagentResult)
     ///   Core 项目不知道 SubagentFactory 存在 —— 边界清晰。
-    ///   TUI 装配 SubagentFactory + TaskTool 一起(Program.cs),把它们注入到主 agent 的 allTools。
+    ///   TUI 装配 SubagentFactory + SubagentTool 一起(Program.cs),把它们注入到主 agent 的 allTools。
     ///
     /// 返回格式:
     ///   始终以 "[Subagent: {description}]\n[Iterations: {N}, Elapsed: {Xms}]\n\n{digest}" 形式返回
@@ -34,14 +34,14 @@ namespace ClawCode.Agents.Tools
     ///
     /// Trace 事件:
     ///   在子 agent 启动/结束 publish ToolInvoking/ToolCompleted(由 SubagentHandle 内部发)。
-    ///   TaskTool 这里**不再**重复发(避免双 trace),只把 trace 传给 handle 构造。
+    ///   SubagentTool 这里**不再**重复发(避免双 trace),只把 trace 传给 handle 构造。
     /// </remarks>
-    public sealed class TaskTool
+    public sealed class SubagentTool
     {
         private readonly SubagentFactory _factory;
         private readonly TimeSpan? _defaultTimeout;
 
-        public TaskTool(SubagentFactory factory, TimeSpan? defaultTimeout = null)
+        public SubagentTool(SubagentFactory factory, TimeSpan? defaultTimeout = null)
         {
             _factory = factory ?? throw new ArgumentNullException(nameof(factory));
             _defaultTimeout = defaultTimeout;
@@ -49,13 +49,13 @@ namespace ClawCode.Agents.Tools
 
         /// <summary>
         /// 注册为 M.E.AI 工具的工厂方法。供 Program.cs / 测试用。
-        /// 显式传 name="Task" —— 跟 Claude Code 工具约定一致(LLM 看到的是 Task 工具)。
+        /// 显式传 name="Subagent" —— 跟 Claude Code 工具约定一致(LLM 看到的是 Subagent 工具)。
         /// </summary>
         public static AIFunction Create(SubagentFactory factory, TimeSpan? defaultTimeout = null)
         {
             return AIFunctionFactory.Create(
-                new TaskTool(factory, defaultTimeout).RunSubagentAsync,
-                name: "Task",
+                new SubagentTool(factory, defaultTimeout).RunSubagentAsync,
+                name: "Subagent",
                 description: "Spawn an isolated read-only subagent to investigate something and return a digest. " +
                     "The subagent can ONLY use ReadFile / Glob / Grep / Explore tools — it cannot modify files, " +
                     "run shell commands, or call the network. Use this for delegating read-only investigations " +
@@ -77,11 +77,11 @@ namespace ClawCode.Agents.Tools
             // 参数兜底:让 LLM 看到明确报错而不是无意义的子 agent 调用
             if (string.IsNullOrWhiteSpace(description))
             {
-                return "[Error] Task requires a non-empty 'description' argument.";
+                return "[Error] Subagent requires a non-empty 'description' argument.";
             }
             if (string.IsNullOrWhiteSpace(prompt))
             {
-                return "[Error] Task requires a non-empty 'prompt' argument.";
+                return "[Error] Subagent requires a non-empty 'prompt' argument.";
             }
 
             var sw = Stopwatch.StartNew();
@@ -112,7 +112,7 @@ namespace ClawCode.Agents.Tools
             {
                 // 兜底:连 handle 都没造出来就异常(不该发生)—— 包成 Error 字符串
                 sw.Stop();
-                return $"[Error] Task tool failed: {ex.GetType().Name}: {ex.Message}";
+                return $"[Error] Subagent tool failed: {ex.GetType().Name}: {ex.Message}";
             }
         }
     }

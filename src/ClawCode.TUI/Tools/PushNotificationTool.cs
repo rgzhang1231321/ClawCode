@@ -76,14 +76,20 @@ namespace ClawCode.TUI.Tools
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
+                // PsUtf8Prefix 让 PowerShell 5.1 子进程把 stdout/stderr 改成 UTF-8(默认 OEM/GBK -> 中文乱码)
+                //   message 不进命令行,只走 $env:CLAWCODE_NOTIFY_MSG,前缀对脚本安全
+                const string PsUtf8Prefix = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
                 return new ProcessStartInfo("powershell.exe")
                 {
                     // -Command 后接固定脚本(不含用户数据),脚本内部读 $env:CLAWCODE_NOTIFY_MSG
-                    ArgumentList = { "-NoProfile", "-NonInteractive", "-Command", WindowsToastScript },
+                    ArgumentList = { "-NoProfile", "-NonInteractive", "-Command", PsUtf8Prefix + WindowsToastScript },
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardError = true,
-                    RedirectStandardOutput = true
+                    RedirectStandardOutput = true,
+                    // 显式 UTF-8 解码 -- 跟 SystemProcessRunner 同款
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
                 };
             }
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))

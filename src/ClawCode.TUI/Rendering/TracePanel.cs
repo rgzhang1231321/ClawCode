@@ -98,6 +98,8 @@ namespace ClawCode.TUI.Rendering
             AwaitingApproval a => ("approval.await", a.ToolName),
             ApprovalResolved r => ("approval.resolved", $"{r.ToolName} approved={r.Approved}"),
             DecisionRecorded d => ("decision", $"{d.Decision} → {d.Outcome} | {Truncate(d.Context, 50)}{(d.DurationMs > 0 ? $" ({d.DurationMs}ms)" : "")}"),
+            InputRequestEmitted i => ("input.request", $"{i.ToolName} req={Truncate(i.RequestId, 12)}"),
+            InputRequestResolved r => ("input.resolved", $"req={Truncate(r.RequestId, 12)} outcome={r.Outcome}"),
             _ => (evt.GetType().Name, ""),         // 兜底:未来加新事件不漏
         };
 

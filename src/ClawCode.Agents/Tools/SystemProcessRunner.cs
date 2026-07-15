@@ -34,9 +34,11 @@ namespace ClawCode.Agents.Tools
     ///   ArgumentList 是结构化参数,框架自己处理 quoting,跨平台一致
     /// 
     /// 5) **编码**:
-    ///   StandardOutputEncoding/StandardErrorEncoding 不显式设 → 用 OS 默认
-    ///   Windows 10+ 默认是 UTF-8(CodePage 65001),Linux 默认也是 UTF-8
-    ///   .NET 10 在 Windows 上是 UTF-8 默认,跨平台行为对齐
+    ///   StandardOutputEncoding/StandardErrorEncoding 显式设 Encoding.UTF8 →
+    ///   .NET 把子进程 pipe 字节按 UTF-8 解码(不再用 OEM/ANSI codepage)
+    ///   Windows 子进程(尤其是 PowerShell 5.1)默认发 OEM/UTF-16,不是 UTF-8 —— 所以光设 .NET 侧不够,
+    ///   调用方还要在 -Command 前加 "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" 让子进程自己也发 UTF-8
+    ///   Bash 子进程通过 spec.Environment 设 LC_ALL=C.UTF-8 + LANG=C.UTF-8 + PYTHONIOENCODING=utf-8
     /// </remarks>
     public sealed class SystemProcessRunner : IProcessRunner
     {
@@ -58,6 +60,10 @@ namespace ClawCode.Agents.Tools
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 RedirectStandardInput = spec.Stdin != null,
+                // 重定向 pipe 时 .NET 默认按子进程 OEM/ANSI codepage 解码 → 中文 Windows 变 GBK 乱码
+                //   显式 UTF-8 让 .NET 按 UTF-8 解码(子进程是否发 UTF-8 取决于调用方 —— 见 PowerShell prefix / Bash env)
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
             };
             // 2) ArgumentList.Add(每条参数独立加)—— 框架自动做 quoting
             //    不用 psi.Arguments = "...",后者要手写引号转义,容易注入漏洞
@@ -70,6 +76,15 @@ namespace ClawCode.Agents.Tools
             if (!string.IsNullOrEmpty(spec.WorkingDirectory))
             {
                 psi.WorkingDirectory = spec.WorkingDirectory;
+            }
+            // spec.Environment 不为 null 时,按 key 覆盖父进程环境变量
+            //   psi.Environment 在 .NET 上是"父 env 拷贝 + 按 key 覆盖",PATH / HOME / USERPROFILE 等会自动继承
+            if (spec.Environment is not null)
+            {
+                foreach (var (k, v) in spec.Environment)
+                {
+                    psi.Environment[k] = v;
+                }
             }
             // 4) 启动进程 + 准备 stdout/stderr 异步捕获
             //    Stopwatch 记录总耗时,从启动前开始计

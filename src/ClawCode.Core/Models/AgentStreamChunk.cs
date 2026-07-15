@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Text;
+using Microsoft.Extensions.AI;
 
 namespace ClawCode.Core.Models
 {
@@ -51,6 +52,26 @@ namespace ClawCode.Core.Models
         /// Reason 简述为什么会重试(首轮泄漏 / 第二次仍泄漏 等),不携带 LLM 原始内容(已剥)。
         /// </summary>
         public sealed record AutoRetry(string Reason) : AgentStreamChunk;
+
+        /// <summary>
+        /// agent 中途向用户请求输入(工具调用前审批 / 结构化询问 / MCP elicitation)。
+        /// 流遇到本 chunk 后会结束(不 yield TurnComplete),调用方应:
+        ///   1. 渲染审批 UI 让用户决定
+        ///   2. 调 <see cref="IClawAgent.ContinueAsync"/> 带 <see cref="InputResponseContent"/> 恢复
+        /// <para>
+        /// RequestId 关联 request/response 对(MAF ToolApprovalRequestContent.RequestId,跨 /resume 持久化);
+        /// ToolName / ArgsJson 给渲染层展示"要批啥";
+        /// Source 携带原始 <see cref="ToolApprovalRequestContent"/>,渲染层用它调 <c>source.CreateResponse(approved, reason)</c>
+        /// 或 <c>source.CreateAlwaysApproveToolResponse()</c> 构造对应 <see cref="InputResponseContent"/>;
+        /// PromptText 可空,额外人类可读提示(MAF ToolApprovalRequestContent 暂不带,预留给后续 MCP elicitation / 结构化输入)。
+        /// </para>
+        /// </summary>
+        public sealed record InputRequest(
+            string RequestId,
+            string ToolName,
+            string ArgsJson,
+            ToolApprovalRequestContent Source,
+            string? PromptText = null) : AgentStreamChunk;
     }
 
 }

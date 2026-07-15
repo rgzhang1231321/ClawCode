@@ -1,10 +1,12 @@
-using ClawCode.Agents.Memory;
+using ClawCode.Agents.Middleware;
 using ClawCode.Agents.PromptEngineering;
+using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Memory;
 using ClawCode.Core.Models;
 using ClawCode.Core.Observability;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Compaction;
 using Microsoft.Extensions.AI;
 using OpenAI.Chat;
 using System;
@@ -15,10 +17,10 @@ using System.Text;
 namespace ClawCode.Agents
 {
     /// <summary>
-    /// Phase 20:会话历史压缩策略。决定 <see cref="InMemoryChatHistoryProvider"/> 是否挂 reducer、用哪种。
-    /// - <see cref="Off"/>      = 不挂 reducer(MAF 默认行为,所有消息都保留)
-    /// - <see cref="Truncate"/> = 挂 <see cref="MessageCountingChatReducer"/>(限条数,丢弃最老)
-    /// - <see cref="Llm"/>      = 挂 <see cref="LlmSummaryChatReducer"/>(调 LLM 把老消息压成摘要)
+    /// 会话历史压缩策略。决定 <see cref="CompactionProvider"/> 挂哪种 <see cref="CompactionStrategy"/>。
+    /// - <see cref="Off"/>      = 不挂 provider(MAF 默认行为,所有消息都保留)
+    /// - <see cref="Truncate"/> = 挂 <see cref="TruncationCompactionStrategy">(限条数,丢弃最老)
+    /// - <see cref="Llm"/>      = 挂 <see cref="SummarizationCompactionStrategy">(调 LLM 把老消息压成摘要)
     /// </summary>
     public enum SummarizationMode
     {
@@ -35,25 +37,49 @@ namespace ClawCode.Agents
         private readonly IChatClient _chatClient;
         private readonly IFrameworkTrace _trace;
         private readonly IFrameworkApprovalCallback _approvalCallback;
+        // 命令级权限策略(从配置读 allow/deny 编译)—— Phase Z:提到 AgentFactory 层
+        //   作为 ToolApprovalAgent.AutoApprovalRules 的数据源,让"配置层放行"在 ToolApprovalAgent
+        //   这一层就完成,工具内部不再调 policy.Evaluate
+        //   null = 老行为,工具内部 policy 默认放行(向后兼容单测 / Subagent 场景)
+        private readonly ICommandPermissionPolicy? _permissions;
         // 开发/调试开关:把工具异常 stack trace / 内部路径回灌给 LLM
         //   true  -> 方便开发期诊断(LLM 能看到详细错误)
         //   false -> 生产安全(只回简短错误,防泄漏内部结构/路径)
         // 跟 UseFunctionInvocation.IncludeDetailedErrors 直接对应
         private readonly bool _includeDetailedErrors;
+        // LLM 请求失败重试装饰器配置(主 Agent only):
+        //   null = 不挂 RetryChatClient,行为等价重试机制之前(向后兼容单测 / Subagent 场景)
+        //   非 null 且 Enabled = true = pipeline 最内层挂 RetryChatClient
+        //   覆盖:HttpRequestException + 429/5xx,默认 5 次 + 指数退避 + jitter
+        //   不覆盖:Subagent / WebContentSummarizer(那些路径有别的降级)
+        private readonly LlmRetryConfig? _retryConfig;
+        // Phase 4:todo 状态存储 -- 透传给 ClawCode,在 SendAsync 每轮注入 <system-reminder>
+        //   null = 不注入 reminder(向后兼容 Subagent 场景 / 单测 / 老调用方)
+        //   非 null = ClawCode.SendAsync 会在 RunStreamingAsync 前注入当前 todo 状态
+        //   由 Program.cs 装配时传入同一个 TodoStore 单例(跟 TodoWriteTool 共享)
+        private readonly ITodoStore? _todoStore;
         /// <summary>
         /// 创建 <see cref="IClawAgent"/> 实例的工厂。
         /// 把传入的 <see cref="IChatClient"/> 装进 <see cref="ChatClientAgent"/>,
         /// 再包成我们自己的 <see cref="ClawCode"/>。
         ///
         /// Phase 2 最小实现:不挂中间件管线、不挂工具审批(那些是后续 Phase 的事)。
+        /// Phase Z 接 ToolApprovalAgent:<paramref name="permissions"/> 非空时把"需要审批的工具"用
+        ///   <see cref="ApprovalRequiredAIFunction"/> 包,再用 <see cref="ToolApprovalAgent"/> 包
+        ///   ChatClientAgent,AutoApprovalRules 桥接 policy.Allow 决策。
         /// </summary>
-        public AgentFactory(IChatClient chatClient, IFrameworkTrace trace, IFrameworkApprovalCallback approvalCallback, bool includeDetailedErrors = false)
+        /// <param name="retryConfig">LLM 请求失败重试配置。null = 不挂 RetryChatClient(向后兼容旧调用方)。</param>
+        /// <param name="todoStore">Phase 4:todo 状态存储。null = ClawCode 不注入 todo reminder(向后兼容 Subagent / 单测 / 老调用方)。非 null = ClawCode.SendAsync 每轮自动注入当前 todo 状态作为 &lt;system-reminder&gt;。</param>
+        public AgentFactory(IChatClient chatClient, IFrameworkTrace trace, IFrameworkApprovalCallback approvalCallback, bool includeDetailedErrors = false, ICommandPermissionPolicy? permissions = null, LlmRetryConfig? retryConfig = null, ITodoStore? todoStore = null)
         {
             _chatClient = chatClient?? throw new ArgumentNullException(nameof(chatClient));
             _trace = trace?? throw new ArgumentNullException(nameof(trace));
             _approvalCallback = approvalCallback?? throw new ArgumentNullException(nameof(approvalCallback))    ;
             // 默认 false:绝对不要在用户没主动打开的情况下把内部细节喂给 LLM
             _includeDetailedErrors = includeDetailedErrors;
+            _permissions = permissions;
+            _retryConfig = retryConfig;
+            _todoStore = todoStore;
         }
 
         /// <summary>
@@ -130,30 +156,20 @@ namespace ClawCode.Agents
             };
             if (agentConfig.Tools is { Count: > 0 })
             {
-                chatOptions.Tools = [..agentConfig.Tools];
+                // Phase Z:如果配了 ICommandPermissionPolicy,把"需要审批的工具"用
+                //   ApprovalRequiredAIFunction 包(其它工具透传)。
+                //   包过的工具会被 FunctionInvokingChatClient 转成 ToolApprovalRequestContent,
+                //   ToolApprovalAgent 才能拦。没有 policy 配置时维持老行为(工具全部透传,
+                //   跟 Phase 24 之前一样 —— 兼容测试 / Subagent 场景)。
+                chatOptions.Tools = _permissions is null
+                    ? [..agentConfig.Tools]
+                    : [..WrapApprovalRequiredTools(agentConfig.Tools)];
             }
 
-            // Phase 23:每次 Create 都 new 一个 capturer -- /new、/resume 重建 agent 时
-            //   LastTotalTokens 自然重置为 null(第一次请求不靠 usage 判断,走 keepLastN+1 兜底)
-            //   capturer 在 pipeline 和 LlmSummaryChatReducer 之间共享:
-            //     - 主聊天经过 pipeline 时 capturer 捕获每次响应的 TotalTokenCount
-            //     - reducer 读 capturer.LastTotalTokens 判断要不要压缩
-            //     - reducer 自己调 LLM 拿摘要也走 capturer,摘要 usage 会立刻被下一次主请求覆盖
-            //   不在 AgentFactory 构造里建 -- 那样跨 agent 共享,无法 per-session 重置
-            var usageCapturer = new UsageCapturingChatClient(_chatClient);
-
-            // ChatClientAgentOptions 所有字段显式赋值 -- 即便等于默认值,也显式写出
-            // 1) 防止 MAF 升级时默认值变化引入行为漂移
-            // 2) 代码 review / grep 时一眼看清当前 Agent 的全部行为意图
-            // 参考 MAF 1.13 ChatClientAgentOptions:
-            //   https://github.com/microsoft/agent-framework/blob/dotnet-1.13.0/dotnet/src/Microsoft.Agents.AI/ChatClient/ChatClientAgentOptions.cs
-            //
-            // Phase 20:ChatHistoryProvider 不再写死 null -- 按 summarization 决定挂哪个 reducer:
-            //   - Off      -> null (MAF 默认 InMemoryChatHistoryProvider,不挂 reducer,history 无限增长)
-            //   - Truncate -> 挂 MessageCountingChatReducer(限 40 条非 system 消息,保留最老 system)
-            //   - Llm      -> 挂 LlmSummaryChatReducer(老消息压成 summary,保 6 条原样)
-            // 触发时机统一 BeforeMessagesRetrieval:每次 SendAsync 拿 history 之前自动跑 reducer
-            //   /compact 显式触发走 ClawCode.CompactAsync 路径,跟自动 trigger 不冲突
+            // Phase 7+:压三件套(LlmSummaryChatReducer + MessageCountingChatReducer + UsageCapturingChatClient)
+            //   由 MAF 1.13 原生 SummarizationCompactionStrategy / TruncationCompactionStrategy 平替。
+            //   pipeline 顶层直接挂 _chatClient(不再包 UsageCapturingChatClient,SummarizationCompactionStrategy
+            //   自带 token 触发,无需 capturer 拦截)。见 BuildCompactionStrategy 映射。
             var agentOptions = new ChatClientAgentOptions()
             {
 
@@ -166,11 +182,14 @@ namespace ClawCode.Agents
                 ChatOptions = chatOptions,
 
                 // -- 历史 / Context 提供器 --
-                // Phase 20:挂 ChatHistoryProvider(由 summarization 模式决定 null 还是带 reducer 的)
-                // Phase 22:maxTokens 仅对 Llm 档生效,透传给 BuildLlmSummarizingProvider
-                // Phase 23:usageCapturer 透传 -- Llm 档下 reducer 用它读 LastTotalTokens
-                AIContextProviders = null,
-                ChatHistoryProvider = BuildChatHistoryProvider(summarization, maxTokens, usageCapturer),
+                // Phase 7+:改用 MAF CompactionProvider(替代旧 InMemoryChatHistoryProvider + ChatReducer)
+                //   ChatHistoryProvider 留 null -> MAF 自动 new InMemoryChatHistoryProvider()(无 reducer)
+                //   AIContextProviders 按 SummarizationMode 挂 CompactionProvider(strategy):
+                //     - Off      -> 空数组(不挂 provider,行为等价 MAF 默认不压缩)
+                //     - Truncate -> [new CompactionProvider(new TruncationCompactionStrategy(MessagesExceed(40), 40))]
+                //     - Llm      -> [new CompactionProvider(new SummarizationCompactionStrategy(client, trigger, 6))]
+                ChatHistoryProvider = null,
+                AIContextProviders = BuildCompactionProvider(BuildCompactionStrategy(summarization, maxTokens)),
 
                 // -- 关键:方案 B ---
                 // 保留下方手写的 UseFunctionInvocation 中间件,告诉 ChatClientAgent
@@ -209,11 +228,19 @@ namespace ClawCode.Agents
             // 没有这一步,LLM 会"决定调工具"但 MAF 不会"真的去调",我们收不到 ToolResult chunk
             // 参见 src/ClawCode.Agents/ClawCode.cs 中 FunctionCallContent / FunctionResultContent 配对消费逻辑
             //
-            // Phase 23:pipeline 顶层挂 usageCapturer(包在 _chatClient 外面)
-            //   每次主聊天 LLM 调用的响应都会被 capturer 拦截,Usage.TotalTokenCount 存到 LastTotalTokens
-            //   工具调用循环里多次 LLM 调用都会更新 capturer,最后一次的值就是基准(包含完整工具链的 token 数)
-            var pipeline = usageCapturer
+            // Phase 7+:顶层直接挂 _chatClient(不再包 UsageCapturingChatClient),
+            //   SummarizationCompactionStrategy 自带 token 触发,无需 capturer 拦截 usage
+            //
+            // LLM 重试装饰器(retry-mechanism phase):
+            //   挂在 UseFunctionInvocation **之下**(最内层) -- retry 先于 function invocation 执行
+            //   这样工具调用循环里每次调 LLM 都经过 RetryChatClient(防止 FunctionInvokingChatClient 绕过重试)
+            //   _retryConfig=null 或 Enabled=false 时透传,行为等价重试机制之前(向后兼容单测)
+            //   覆盖范围只主 Agent(Subagent / WebContentSummarizer 各自有降级路径)
+            var pipeline = _chatClient
                 .AsBuilder()
+                .Use(c => _retryConfig is { Enabled: true } rc
+                    ? new RetryChatClient(c, rc, _trace)
+                    : c)
                 .UseFunctionInvocation(configure: cfg =>
                 {
                     // 10 轮上限:防 LLM 死循环调工具烧 token(默认 1 太严,40+ 危险)
@@ -229,65 +256,175 @@ namespace ClawCode.Agents
                 }).Build();
             var innerAgent = new ChatClientAgent(pipeline, agentOptions);
 
-            return new ClawCode(innerAgent, agentConfig, _trace, _approvalCallback, summarization);
+            // Phase Z:有 policy 配置 + 有 ApprovalRequiredAIFunction 包装的工具时,挂 ToolApprovalAgent
+            //   让它把 ToolApprovalRequestContent 接住并通过 AutoApprovalRules 把 policy.Allow 决策落地。
+            //   ToolApprovalAgent 是 DelegatingAIAgent,会自动把 AutoApprovalRules 没放行的工具调用
+            //   转成 ToolApprovalRequestContent 流出来,claude 端再 yield InputRequest chunk + 挂起。
+            //   没用 policy / 没用 ApprovalRequiredAIFunction 时:跳过这层,跟 Phase 24 之前的行为一致。
+            var finalAgent = (Microsoft.Agents.AI.AIAgent)innerAgent;
+            if (_permissions is not null && HasApprovalRequiredTools(agentConfig.Tools))
+            {
+#pragma warning disable MAAI001  // ToolApprovalAgent 标 [Experimental],跟其它实验字段同款 #pragma 抑制
+                finalAgent = new ToolApprovalAgent(innerAgent, new ToolApprovalAgentOptions
+                {
+                    AutoApprovalRules = BuildAutoApprovalRules(),
+                });
+#pragma warning restore MAAI001
+            }
+
+            return new ClawCode(finalAgent, agentConfig, _trace, _approvalCallback, summarization, BuildCompactionStrategy(summarization, maxTokens), _permissions, todoStore: _todoStore);
         }
 
-        // Phase 20:按 SummarizationMode 决定挂什么 ChatHistoryProvider
-        //   - Off      -> 把 options.ChatHistoryProvider 显式设为"空 InMemoryChatHistoryProvider"
-        //                -- 因为 MAF ChatClientAgent 构造里看到 options.ChatHistoryProvider=null 时
-        //                会自动 new 一个 InMemoryChatHistoryProvider()(见 MAF 1.13 ChatClientAgent.cs:136)
-        //                那个自动建的 provider 没 ChatReducer,行为等价"off"
-        //                显式给一个 InMemoryChatHistoryProvider() 不挂 reducer,跟 MAF 默认行为对齐,
-        //                但让我们代码里能直接 cast ChatHistoryProvider 到 InMemoryChatHistoryProvider
-        //                并识别"它是 off 模式"(ChatReducer=null)
-        //   - Truncate -> InMemoryChatHistoryProvider + MessageCountingChatReducer(maxMessages=40)
-        //   - Llm      -> InMemoryChatHistoryProvider + LlmSummaryChatReducer(keepLastN=6,调主 chat client 摘要)
-        // MessageCountingChatReducer 标了 [Experimental(MEAI001)],跟 MAF 的 MAAI001 一样用 #pragma 抑制
-        // Phase 23:加 usageCapturer 参数,Llm 档下透传给 reducer 当 usage 数据源
-        private ChatHistoryProvider? BuildChatHistoryProvider(SummarizationMode mode, int? maxTokens, UsageCapturingChatClient usageCapturer)
+        // Phase Z:判断工具集里有没有"需要审批的工具"(Bash/PowerShell/RunScript/Write/Edit)
+        //   有任何一个才挂 ToolApprovalAgent —— 没有的话(纯只读 subagent)挂了也是空跑
+        private static bool HasApprovalRequiredTools(IReadOnlyList<AIFunction> tools)
         {
-            return mode switch
+            foreach (var t in tools)
             {
-                // 不传 null:虽然 MAF 会自动填 InMemoryChatHistoryProvider() 兜底,但我们自己显式给一个
-                //   这样 (ChatHistoryProvider as InMemoryChatHistoryProvider) 一定非空,CompactAsync 里
-                //   统一通过 ChatReducer==null 识别"off"模式,分支清晰
-                SummarizationMode.Off => new InMemoryChatHistoryProvider(),
-                SummarizationMode.Truncate => BuildTruncatingProvider(),
-                SummarizationMode.Llm => BuildLlmSummarizingProvider(maxTokens, usageCapturer),
-                _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "未知 SummarizationMode"),
+                if (s_approvalRequiredToolNames.Contains(t.Name))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static readonly HashSet<string> s_approvalRequiredToolNames = new(StringComparer.Ordinal)
+        {
+            "Bash", "PowerShell", "RunScript", "Write", "Edit",
+        };
+
+        // Phase Z:把可执行命令的工具(Bash / PowerShell / Write / Edit / RunScript)包成 ApprovalRequiredAIFunction
+        //   只包"会修改外部状态"的工具 —— Read/Glob/Grep/Explore/AskUserQuestion/PushNotification/Web*
+        //   是只读 / 用户交互,默认不审批(用户可以在 ToolApprovalAgent 的 AutoApprovalRules 显式放行)
+        //   公开类型 ctor(AIFunction inner),MEAI 10.7 / MAF 1.13 验证过
+        private static IEnumerable<AIFunction> WrapApprovalRequiredTools(IReadOnlyList<AIFunction> source)
+        {
+            var requiresApproval = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "Bash", "PowerShell", "RunScript", "Write", "Edit",
+            };
+            foreach (var tool in source)
+            {
+                if (requiresApproval.Contains(tool.Name))
+                {
+                    yield return new ApprovalRequiredAIFunction(tool);
+                }
+                else
+                {
+                    yield return tool;
+                }
+            }
+        }
+
+        // 之前用反射拿 ctor 是为兼容 ApprovalRequiredAIFunction 是 internal 类型的猜想,
+        //   实测 MEAI 10.7 该类型是 public sealed + public ctor(AIFunction),直接 new 最简洁。
+        //   反射方案保留以备升级时 internal 化,但默认路径走 direct。
+
+        // Phase Z:把 ICommandPermissionPolicy 包成 AutoApprovalRules(返回 true = 放行)
+        //   决策:
+        //     Allow  -> true  (ToolApprovalAgent 自动放行,FunctionInvokingChatClient 执行工具)
+        //     Deny   -> false (ToolApprovalRequestContent 流出,但 ClawCode 在 InputRequest 阶段自动拒,不问用户)
+        //     Ask    -> false (流出 ToolApprovalRequestContent,ClawCode yield InputRequest 等用户决定)
+        //   抽参逻辑跟 Phase Y4 BashTool 同款(Bash/PowerShell/RunScript 抽 command,Write/Edit 抽 path)
+        private Func<FunctionCallContent, ValueTask<bool>>[] BuildAutoApprovalRules()
+        {
+            if (_permissions is null)
+            {
+                return [];
+            }
+            var evaluate = _permissions;
+            return
+            [
+                fcc => new ValueTask<bool>(EvaluateForTool(fcc, evaluate) == CommandVerdict.Allow),
+            ];
+        }
+
+        private static CommandVerdict EvaluateForTool(FunctionCallContent fcc, ICommandPermissionPolicy policy)
+        {
+            // 工具参数可能是 IDictionary<string, object?> 或 AIFunctionArguments 等多种形态
+            //   统一抽成 (key, value-string) 列表,policy.Ask/Deny 走 Ask fallback
+            var argKey = fcc.Name switch
+            {
+                "Bash" or "PowerShell" or "RunScript" => "command",
+                "Write" or "Edit" => "path",
+                _ => null,
+            };
+            if (argKey is null)
+            {
+                // 不在我们的白名单里(Read/Glob/Grep/Explore/AskUserQuestion 等)
+                //   走 Ask 默认 —— 让 ToolApprovalRequestContent 流出去,ClawCode 透传给用户
+                return CommandVerdict.Ask;
+            }
+            string commandLike;
+            try
+            {
+                commandLike = ExtractStringArg(fcc.Arguments, argKey);
+            }
+            catch
+            {
+                return CommandVerdict.Ask;
+            }
+            return policy.Evaluate(fcc.Name, commandLike).Verdict;
+        }
+
+        private static string ExtractStringArg(IDictionary<string, object?>? arguments, string key)
+        {
+            if (arguments is null || !arguments.TryGetValue(key, out var v) || v is null)
+            {
+                // 拿不到合法 command/path → 当作 Ask(让用户拍板)
+                return string.Empty;
+            }
+            return v switch
+            {
+                string s => s,
+                System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.String => je.GetString() ?? string.Empty,
+                _ => v.ToString() ?? string.Empty,
             };
         }
 
-        private ChatHistoryProvider BuildTruncatingProvider()
+        // Phase 7+:按 SummarizationMode 映射到 MAF CompactionStrategy
+        //   - Off      -> null (不挂 provider,MAF 默认行为,history 无限增长)
+        //   - Truncate -> TruncationCompactionStrategy(MessagesExceed(40), minimumPreservedGroups: 40)
+        //                 限 40 条非 system 消息,丢最老,保留 system + 工具调用原子组
+        //   - Llm      -> SummarizationCompactionStrategy(_chatClient, trigger, minimumPreservedGroups: 6)
+        //                 maxTokens 非 null -> trigger=TokensExceed(maxTokens);null -> 兜底走 MessagesExceed(20)
+        //   全部标 [Experimental(MAAI001)],跟 ToolApprovalAgent 同款 #pragma 包裹
+        //   配置面兼容:用户 appsettings.json 写 "Agent.Summarization=truncate" 仍可读,
+        //     枚举本身不动,只在 AgentFactory 内部映射成 CompactionStrategy
+#pragma warning disable MAAI001
+        private CompactionStrategy? BuildCompactionStrategy(SummarizationMode mode, int? maxTokens)
         {
-            // MessageCountingChatReducer(maxMessages=40):
-            //   限 40 条非 system 消息(老 system 保留),超过丢最老
-            //   MEAI 10.7 标 [Experimental(MEAI001)],跟 MAF MAAI001 同样的 #pragma 抑制策略
-            //   触发事件 = BeforeMessagesRetrieval(每次 SendAsync 拿 history 前自动跑一次)
-#pragma warning disable MEAI001
-            return new InMemoryChatHistoryProvider(new InMemoryChatHistoryProviderOptions
+            return mode switch
             {
-                ChatReducer = new MessageCountingChatReducer(targetCount: 40),
-                ReducerTriggerEvent = InMemoryChatHistoryProviderOptions.ChatReducerTriggerEvent.BeforeMessagesRetrieval,
-            });
-#pragma warning restore MEAI001
+                SummarizationMode.Off => null,
+                SummarizationMode.Truncate => new TruncationCompactionStrategy(
+                    CompactionTriggers.MessagesExceed(40),
+                    minimumPreservedGroups: 40),
+                SummarizationMode.Llm => new SummarizationCompactionStrategy(
+                    _chatClient,
+                    maxTokens is null
+                        ? CompactionTriggers.MessagesExceed(20)
+                        : CompactionTriggers.TokensExceed(maxTokens.Value),
+                    minimumPreservedGroups: 6),
+                _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "未知 SummarizationMode"),
+            };
         }
+#pragma warning restore MAAI001
 
-        private ChatHistoryProvider BuildLlmSummarizingProvider(int? maxTokens, UsageCapturingChatClient usageCapturer)
+        // Phase 7+:把 CompactionStrategy 包成 AIContextProvider 列表(挂 ChatClientAgentOptions.AIContextProviders)
+        //   strategy null -> 返空数组(等价不挂 provider,MAF 默认不压缩)
+        //   strategy 非空 -> [new CompactionProvider(strategy)](自动每次 InvokingAsync 跑压缩)
+        //   /compact 显式触发走 ClawCode.CompactAsync,直接调 CompactionProvider.CompactAsync 静态 helper
+#pragma warning disable MAAI001
+        private static IReadOnlyList<AIContextProvider> BuildCompactionProvider(CompactionStrategy? strategy)
         {
-            // LlmSummaryChatReducer(keepLastN=6):
-            //   老消息调 LLM 压成结构化摘要 + 保留最后 6 条原样
-            //   摘要用 Assistant role 包成 [Summary] 开头的消息,LLM 知道"这是历史摘要"
-            //   失败兜底:LLM 抛异常时返原 list,不破坏 session
-            // Phase 22:maxTokens 透传 -- 非 null 时按 token 触发压缩,null 走原 keepLastN 消息数触发
-            // Phase 23:usageCapturer 同时作为 client(走 capturer -> 拦截 usage) 和 usageSource(读 LastTotalTokens)
-            //   - 第一个参数 client:reducer 调 LLM 拿摘要走 capturer,摘要响应的 usage 也被捕获
-            //   - 第二个参数 usageSource:reducer 读主聊天捕获的 LastTotalTokens 判断要不要压
-            return new InMemoryChatHistoryProvider(new InMemoryChatHistoryProviderOptions
+            if (strategy is null)
             {
-                ChatReducer = new LlmSummaryChatReducer(usageCapturer, usageCapturer, keepLastN: 10, maxTokens: maxTokens),
-                ReducerTriggerEvent = InMemoryChatHistoryProviderOptions.ChatReducerTriggerEvent.BeforeMessagesRetrieval,
-            });
+                return Array.Empty<AIContextProvider>();
+            }
+            return new[] { new CompactionProvider(strategy) };
         }
+#pragma warning restore MAAI001
     }
 }

@@ -11,6 +11,18 @@ namespace ClawCode.Agents.Tools
 {
     public sealed class PowerShellTool
     {
+        // 工具注册名 = "PowerShell"(AIFunctionFactory.Create 默认用方法名 PowerShellAsync 去 Async = "PowerShell")
+        //
+        // 平台策略(跟 DefaultTools.CreateShellToolSet 配合):
+        //   - 仅在 Windows 注册(OperatingSystem.IsWindows() 为 true 时才挂进 allTools)
+        //   - 非 Windows 平台不注册 -- LLM 看不到 PowerShell 工具,跨平台 shell 走 Bash
+        //   - 在 Windows 上 PowerShell 是主 shell:Windows 原生命令(如 Get-ChildItem / Remove-Item /
+        //     $env:VAR)应优先用 PowerShell,Bash 仅作为 Unix 风格命令的 fallback
+        //
+        // 为什么不在非 Windows 注册:
+        //   - powershell 二进制在 Linux/macOS 上通常不在 PATH(pwsh 跟 powershell 是两个东西)
+        //   - 即使装了 pwsh,非 Windows 用户更习惯 bash/zsh,暴露 PowerShell 工具是噪音
+        //   - BashTool 已经跨平台(.NET ProcessStartInfo 在 Windows 上调 cmd/bash 都行)
         // 默认 30s,clamp 范围 1s - 5min
         // 30s 是 dotnet build 小项目 / git status / ls / cat 等典型命令的合理上限
         // 5min 是 dotnet build 大项目 / dotnet test 全套 / npm install 的实际需求
@@ -56,7 +68,12 @@ namespace ClawCode.Agents.Tools
             _truncator = truncator ?? new OutputTruncator();
         }
 
-        [Description("Execute a PowerShell command and return stdout, stderr, and exit code. Subject to permission policy: 'deny' rules block immediately, 'ask' rules require explicit user approval, 'allow' rules pass through. Commands exceeding the timeout are killed (with process tree).")]
+        [Description("Windows primary shell - only available on Windows (not registered on Linux/macOS; use Bash there). " +
+            "On Windows, prefer PowerShell for Windows-native commands (Get-ChildItem, Remove-Item, $env:VAR, registry, WMI); " +
+            "use Bash only for Unix-style commands. " +
+            "Execute a PowerShell command and return stdout, stderr, and exit code. " +
+            "Subject to permission policy: 'deny' rules block immediately, 'ask' rules require explicit user approval, 'allow' rules pass through. " +
+            "Commands exceeding the timeout are killed (with process tree).")]
         public async Task<string> PowerShellAsync(
             [Description("PowerShell command to execute. Can be simple ('ls -la') or complex pipelines ('find . -name \"*.cs\" | xargs grep \"TODO\"'). Will be passed to 'powershell -Command'.")]
             string command,
@@ -66,35 +83,8 @@ namespace ClawCode.Agents.Tools
             int? timeoutMs = null,
             CancellationToken cancellationToken = default)
         {
-            // (1) 权限策略 —— 第一道关
-            //    Deny 立即返回,根本不问用户(用户配 deny 就是 "永不跑,无论谁问")
-            var decision = _permissions.Evaluate("PowerShell", command);
-            if (decision.Verdict == CommandVerdict.Deny)
-            {
-                return FormatBlocked(command, decision.Reason);
-            }
-            // (2) Ask → 必须问用户
-            //    approval 没注册 → 拒绝(安全默认:宁愿不跑也别裸奔)
-            //    跟 ClawAgent 一致:"anyone who wants 'always ask or die' must register an always-deny callback"
-            if (decision.Verdict == CommandVerdict.Ask)
-            {
-                if (_approval is null)
-                {
-                    return FormatBlocked(command, "approval required but no callback registered");
-                }
-                // grant key 用命令"骨架"(路径 → <PATH>):批一次 Remove-Item <PATH> 后,Remove-Item 别的路径也免问
-                //   不含路径的命令(如 `Get-ChildItem`)原样作为 grant key
-                //   替换 command 字段而不是加新字段:TuiApprovalCallback 用 command 作为 grant key,简单直接
-                var grantKey = BashPathExtractor.BuildGrantKey(command);
-                var argsJson = JsonSerializer.Serialize(new { command = grantKey, cwd, timeoutMs });
-                var approved = await _approval.RequestApprovalAsync("PowerShell", argsJson, cancellationToken).ConfigureAwait(false);
-                if (!approved)
-                {
-                    return FormatBlocked(command, "user denied approval");
-                }
-            }
-            // (3) Allow:直通,不问
-
+            // Phase 4:policy.Evaluate + Ask 分支已迁到 ToolApprovalAgent + AutoApprovalRules
+            //   工具内部不再调 policy/approval;越界 cwd 仍走 RequestOutsideWorkspaceAccessAsync
             // (4) 工作目录检查 —— 跟文件工具一模一样的模式
             //    用 "exec" 作为 operation(不是 "read"/"write"):UI/审计据此分类
             var access = _paths.ResolveDirectoryPath(cwd);
@@ -133,9 +123,13 @@ namespace ClawCode.Agents.Tools
             // (6) 构造 ProcessSpec + Run
             //    powershell -Command "command":整条命令作为 PowerShell 命令执行(支持管道 / 重定向 / 通配)
             //    不用 RawArgs:那条路径要手写 shell quoting,容易注入
+            //    PsUtf8Prefix:让 PowerShell 5.1 子进程把 stdout/stderr 改成 UTF-8 编码(默认是 OEM/ANSI -> 中文 Windows 是 GBK)
+            //      只设 .NET 侧 StandardOutputEncoding=UTF8 不够 -- 子进程得自己发 UTF-8 字节才对
+            //      幂等:用户命令也设这个就重复设,无害
+            const string PsUtf8Prefix = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
             var spec = new ProcessSpec(
                 FileName: "powershell",
-                Arguments: new[] { "-NoProfile", "-NonInteractive", "-Command", command },
+                Arguments: new[] { "-NoProfile", "-NonInteractive", "-Command", PsUtf8Prefix + command },
                 WorkingDirectory: workingDir);
             ProcessResult result;
             try

@@ -19,68 +19,6 @@ namespace ClawCode.Tests.Tools
                 return Task.FromResult(new ProcessResult(0, "ok", "", 10, false));
             }
         }
-
-        [Fact]
-        public async Task Ask_approval收到的是骨架command_不是原命令()
-        {
-            // policy Ask → 调 approval 时 command 字段应该是 `rm <PATH>` 而不是 `rm /etc/passwd`
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var approval = new FakeApprovalCallback { NextApprovalResult = true };
-            var runner = new FakeProcessRunner();
-            var tool = new BashTool(workspaceRoot: Path.GetTempPath(), approval: approval, strictMode: false, permissions: policy, runner: runner);
-
-            var result = await tool.BashAsync("rm /etc/passwd");
-
-            Assert.Contains("ok", result);
-            // 实际跑的 command 应该是原命令(grant key 只影响 approval,不影响执行)
-            // Phase 16b:外面包一层 `export PATH="$PATH:<父PATH>"; <user_cmd>` 修 git-bash PATH 覆盖
-            //   验证:原命令包含在 runner.LastSpec.Arguments[1] 里(PATH 注入在前面)
-            Assert.NotNull(runner.LastSpec);
-            Assert.Contains("rm /etc/passwd", runner.LastSpec!.Arguments[1]);
-            Assert.Contains("export PATH=", runner.LastSpec.Arguments[1]);
-            // approval 收到的 argsJson 里的 command 字段应该是骨架
-            //   注意:System.Text.Json 默认把 `<` 转义成 `<`(防 HTML 注入)
-            Assert.Single(approval.ApprovalCalls);
-            var argsJson = approval.ApprovalCalls[0].ArgsJson;
-            Assert.Contains("rm <PATH>", argsJson.Replace("\\u003C", "<").Replace("\\u003E", ">"));
-            Assert.DoesNotContain("/etc/passwd", argsJson);
-        }
-
-        [Fact]
-        public async Task Ask_同骨架不同路径_第二次走grant_cache_不再调approval()
-        {
-            // 验证"批一次,同骨架免问"语义
-            //   但 TuiApprovalCallback.IsGranted 在 FakeApprovalCallback 里没实现,
-            //   只能验证 "第二次调 approval 时 grant key 仍相同"
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var approval = new FakeApprovalCallback { NextApprovalResult = true };
-            var runner = new FakeProcessRunner();
-            var tool = new BashTool(workspaceRoot: Path.GetTempPath(), approval: approval, strictMode: false, permissions: policy, runner: runner);
-
-            await tool.BashAsync("rm /etc/foo");
-            await tool.BashAsync("rm /etc/bar");
-
-            // 两次 ApprovalCalls 的 command 字段都应该是 `rm <PATH>`(JSON 转义后 </>)
-            Assert.Equal(2, approval.ApprovalCalls.Count);
-            var normalize = new Func<string, string>(s => s.Replace("\\u003C", "<").Replace("\\u003E", ">"));
-            Assert.Contains("rm <PATH>", normalize(approval.ApprovalCalls[0].ArgsJson));
-            Assert.Contains("rm <PATH>", normalize(approval.ApprovalCalls[1].ArgsJson));
-        }
-
-        [Fact]
-        public async Task Ask_不含路径命令_原样作为grantKey()
-        {
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var approval = new FakeApprovalCallback { NextApprovalResult = true };
-            var runner = new FakeProcessRunner();
-            var tool = new BashTool(workspaceRoot: Path.GetTempPath(), approval: approval, strictMode: false, permissions: policy, runner: runner);
-
-            await tool.BashAsync("ls -la");
-
-            Assert.Single(approval.ApprovalCalls);
-            Assert.Contains("\"command\":\"ls -la\"", approval.ApprovalCalls[0].ArgsJson);
-        }
-
         [Fact]
         public async Task Allow_不调approval()
         {

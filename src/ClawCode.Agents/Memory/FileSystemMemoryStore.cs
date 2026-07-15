@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 using ClawCode.Core.Memory;
@@ -28,10 +30,13 @@ namespace ClawCode.Agents.Memory
     /// </remarks>
     public sealed class FileSystemMemoryStore : IMemoryStore
     {
+        // 写盘用 -- Encoder 放全部 Unicode(包含 CJK / emoji / RTL),落盘字符串不写 \uXXXX
+        //   读盘 s_readOpts 不设 Encoder:decoder 反向解码与 encoder 选择无关,旧存档照常读
         private static readonly JsonSerializerOptions s_jsonOpts = new()
         {
             WriteIndented = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
         };
 
         private static readonly JsonSerializerOptions s_readOpts = new()

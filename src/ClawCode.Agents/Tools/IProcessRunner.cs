@@ -42,7 +42,8 @@ namespace ClawCode.Agents.Tools
         string FileName,
         IReadOnlyList<string> Arguments,
         string? WorkingDirectory = null,
-        string? Stdin = null);
+        string? Stdin = null,
+        IReadOnlyDictionary<string, string>? Environment = null);
 
     /// <summary>
     /// 进程执行结果 —— "跑出来什么"。

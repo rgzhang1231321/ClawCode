@@ -1,8 +1,12 @@
 ﻿using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Spectre.Console;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Unicode;
 
 namespace ClawCode.TUI.Rendering
 {
@@ -25,8 +29,17 @@ namespace ClawCode.TUI.Rendering
         // 上一轮的思考内容 —— 默认折叠,用户输入 /reason 时回放
         //   每 TurnComplete 时覆盖;null = 上一轮没有思考
         //   不存历史多轮:终端里翻历史价值低,且会无限增长内存
+        // 上一轮的思考内容 -- 默认折叠,用户输入 /reason 时回放
+        //   每 TurnComplete 时覆盖;null = 上一轮没有思考
+        //   不存历史多轮:终端里翻历史价值低,且会无限增长内存
         private string? _lastReasoning;
         private bool _lastHadReasoning;
+        // 最近一次渲染的待审批 InputRequest -- 流以 InputRequest 结束时挂起,
+        //   ChatLoop 看到 HasPendingInputRequest 后调 GetLastPendingInputRequestAsync 取
+        private AgentStreamChunk.InputRequest? _lastPendingRequest;
+        // 同步锁:GetLastPendingInputRequestAsync 跟 RenderStreamingAsync 不同线程
+        //   (流消费在 task A,主循环读在 task B)
+        private readonly object _pendingLock = new();
 
         // 启动欢迎屏 —— 对标 Claude Code CLI:大字 logo + 圆角 Panel + 彩色上下文
         //   info 里的字段都可能为空(model 没配 / workspace 用当前目录),空的用占位符兜底,不留空行
@@ -158,8 +171,8 @@ namespace ClawCode.TUI.Rendering
                                     if (hadReasoning)
                                         AnsiConsole.MarkupLine($"[rgb(120,120,140)]🧠 思考已隐藏 ({reasoning.Length} 字,输入 /reason 查看)[/]");
                                 }
-                                // Markup.Escape 转义 [ / ] —— LLM 流式输出里常见 [TaskBatch: ...] / [Subagent N/M: ...] 之类方括号文本
-                                //   (TaskBatch / Task 工具的 digest 头用方括号),不转义 Spectre 会把 [...] 当颜色/样式标签解析,
+                                // Markup.Escape 转义 [ / ] —— LLM 流式输出里常见 [SubagentBatch: ...] / [Subagent N/M: ...] 之类方括号文本
+                                //   (SubagentBatch / Subagent 工具的 digest 头用方括号),不转义 Spectre 会把 [...] 当颜色/样式标签解析,
                                 //   抛 "Could not find color or style ''"
                                 // 用 Markup 不用 Write —— AnsiConsole.Write(string) 走 IFormattable 路径会把 {0} 当占位符解析,
                                 //   LLM 输出 "the { key: value }" 之类会抛 FormatException("Expected an ASCII digit")
@@ -216,6 +229,17 @@ namespace ClawCode.TUI.Rendering
                             }
                             break;
 
+                        case AgentStreamChunk.InputRequest req:
+                            // Phase 5:ToolApprovalAgent 拦到的待审批 chunk -- 渲染审批卡片
+                            //   流会在这里结束(无 TurnComplete);调用方 ChatLoop 看到 HasPendingInputRequest
+                            //   会再调 ReadApprovalAsync 让用户拍板,然后 ContinueAsync 恢复流
+                            RenderApprovalCard(req);
+                            lock (_pendingLock)
+                            {
+                                _lastPendingRequest = req;
+                            }
+                            break;
+
                         case AgentStreamChunk.TurnComplete:
                             break;
                     }
@@ -233,6 +257,75 @@ namespace ClawCode.TUI.Rendering
                         AnsiConsole.MarkupLine($"[grey]tokens: in {inTok} / out {outTok}[/]");
                     AnsiConsole.WriteLine();
                 }
+            }
+        }
+
+        /// <summary>
+        /// 渲染 InputRequest 审批卡片 -- Phase 5。
+        /// 把工具名 + 参数 + RequestId 显示成卡片,让用户拍板。
+        /// 实际的 y/n 读取在 ReadApprovalAsync 里完成(避免重复 prompt)。
+        /// </summary>
+        public virtual void RenderApprovalCard(AgentStreamChunk.InputRequest req)
+        {
+            lock (ConsoleGate.Sync)
+            {
+                var argsPreview = req.ArgsJson.Length > 200
+                    ? req.ArgsJson[..200] + "..."
+                    : req.ArgsJson;
+                AnsiConsole.MarkupLine($"[yellow]🔍 待审批: {Markup.Escape(req.ToolName)}[/]");
+                AnsiConsole.MarkupLine($"[grey]参数: {Markup.Escape(argsPreview)}[/]");
+                if (!string.IsNullOrEmpty(req.PromptText))
+                {
+                    AnsiConsole.MarkupLine($"[grey]提示: {Markup.Escape(req.PromptText)}[/]");
+                }
+            }
+        }
+
+        /// <summary>
+        /// 读取用户审批响应(4 选项)。返回 MAF AIContent 子类:
+        ///   - Approve / Deny              -> ToolApprovalResponseContent(单次决策)
+        ///   - Always approve (any args)    -> AlwaysApproveToolApprovalResponseContent(以后同工具都放行)
+        ///   - Always approve (these args)  -> AlwaysApproveToolApprovalResponseContent(以后同工具同参数都放行)
+        /// MAF ToolApprovalAgent 收到 AlwaysApprove 后会自动把规则写入 ToolApprovalState.Rules,
+        /// 随 session 自动持久化(/save + /resume 后 standing rule 仍生效)。
+        /// Phase 5 y/n 升级 Phase 7B。
+        /// </summary>
+        public virtual async Task<AIContent> ReadApprovalAsync(
+            AgentStreamChunk.InputRequest req,
+            CancellationToken ct = default)
+        {
+            var choice = await Task.Run(() => AnsiConsole.Prompt(
+                new SelectionPrompt<string>()
+                    .Title("[bold]是否批准此工具调用?[/]")
+                    .AddChoices(new[]
+                    {
+                        "y - 批准(仅本次)",
+                        "a - 以后都批准(任意参数)",
+                        "A - 以后都批准(相同参数)",
+                        "n - 拒绝",
+                    })
+            ), ct).ConfigureAwait(false);
+
+            // 用 InputRequest.Source(MAF 原始 ToolApprovalRequestContent)调对应扩展方法
+            //   它们会拷贝 ToolCall 到 response,这是 ToolApprovalAgent 重新走 AutoApprovalRule 时需要的字段
+            return choice[0] switch
+            {
+                'y' => req.Source.CreateResponse(approved: true, reason: null),
+                'a' => req.Source.CreateAlwaysApproveToolResponse(),
+                'A' => req.Source.CreateAlwaysApproveToolWithArgumentsResponse(),
+                _ => req.Source.CreateResponse(approved: false, reason: "user denied"),
+            };
+        }
+
+        /// <summary>
+        /// 取出最近一次渲染的 InputRequest chunk(由 RenderStreamingAsync 缓存)。
+        /// 流以 InputRequest 结束时挂起,ChatLoop 在 HasPendingInputRequest 后调这个拿到 req。
+        /// </summary>
+        public virtual Task<AgentStreamChunk.InputRequest?> GetLastPendingInputRequestAsync(CancellationToken ct = default)
+        {
+            lock (_pendingLock)
+            {
+                return Task.FromResult(_lastPendingRequest);
             }
         }
 
@@ -344,9 +437,14 @@ namespace ClawCode.TUI.Rendering
                 // JsonSchema 缩进打印:ValueKind 为 Undefined 说明工具没声明入参
                 if (tool.JsonSchema.ValueKind != System.Text.Json.JsonValueKind.Undefined)
                 {
-                    var schema = System.Text.Json.JsonSerializer.Serialize(
+                    var schema = JsonSerializer.Serialize(
                         tool.JsonSchema,
-                        new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+                        new JsonSerializerOptions
+                        {
+                            WriteIndented = true,
+                            // 工具 schema 描述里可能含中文示例(LLM 提供给用户看的) -- 不写 \uXXXX
+                            Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+                        });
                     AnsiConsole.WriteLine();
                     AnsiConsole.MarkupLine("[grey]入参:[/]");
                     AnsiConsole.Write(new Text(schema));

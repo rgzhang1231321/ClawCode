@@ -147,7 +147,7 @@ namespace ClawCode.Tests.Tui
             // MAF 的 AgentResponseUpdate.Contents 可能含多个 AIContent
             //   ClawCode.SendAsync 用 foreach 遍历,每个 content 走对应分支
             //   验证:一帧含 TextContent + FunctionCallContent 两种,两个 chunk 都出现
-            var functionCall = new FunctionCallContent("c1", "ReadFile", new Dictionary<string, object?>
+            var functionCall = new FunctionCallContent("c1", "Read", new Dictionary<string, object?>
             {
                 ["path"] = "/tmp/x"
             });
@@ -170,7 +170,7 @@ namespace ClawCode.Tests.Tui
             Assert.Contains(chunks, c => c is AgentStreamChunk.Text t && t.Content.Contains("先看文件"));
             var toolCall = chunks.OfType<AgentStreamChunk.ToolCall>().FirstOrDefault();
             Assert.NotNull(toolCall);
-            Assert.Equal("ReadFile", toolCall!.ToolName);
+            Assert.Equal("Read", toolCall!.ToolName);
             Assert.Contains("/tmp/x", toolCall.ArgumentsJson);
         }
 
@@ -182,9 +182,9 @@ namespace ClawCode.Tests.Tui
         public async Task SendAsync_后续FunctionResultContent_走callMeta_显示正确name()
         {
             // ClawCode.cs:FunctionResultContent 只携带 CallId,name/args 从 callMeta 字典反查
-            //   验证:先 yield 一个 FunctionCallContent(name="ReadFile", CallId="c1") →
+            //   验证:先 yield 一个 FunctionCallContent(name="Read", CallId="c1") →
             //         再 yield 一个 FunctionResultContent(CallId="c1") →
-            //         ToolResult.ToolName 应是 "ReadFile" 而不是 "(unknown)"
+            //         ToolResult.ToolName 应是 "Read" 而不是 "(unknown)"
             //
             // 实际操作:FunctionResultContent 通常由 MAF FunctionInvocation 中间件注入(GetResponseAsync 路径),
             //   不是 ChatResponseUpdate 直接产出。本测试构造一个**两层 update 的批量**:
@@ -198,13 +198,13 @@ namespace ClawCode.Tests.Tui
                 {
                     new(ChatRole.Assistant, new AIContent[]
                     {
-                        new FunctionCallContent("c1", "ReadFile", new Dictionary<string, object?> { ["path"] = "/tmp/y" })
+                        new FunctionCallContent("c1", "Read", new Dictionary<string, object?> { ["path"] = "/tmp/y" })
                     })
                 },
                 // 中间件空工具集 → 报"unknown tool"错误 → 再次调 GetResponseAsync
                 NonStreamingResponses = new Queue<ChatResponse>(new[]
                 {
-                    new ChatResponse(new ChatMessage(ChatRole.Assistant, "ReadFile unavailable"))
+                    new ChatResponse(new ChatMessage(ChatRole.Assistant, "Read unavailable"))
                 })
             };
             await using var agent = CreateAgent(chat);
@@ -214,7 +214,7 @@ namespace ClawCode.Tests.Tui
             // 关键断言:ToolCall chunk 出现 + name 正确(callMeta 写入成功)
             var toolCall = chunks.OfType<AgentStreamChunk.ToolCall>().FirstOrDefault();
             Assert.NotNull(toolCall);
-            Assert.Equal("ReadFile", toolCall!.ToolName);
+            Assert.Equal("Read", toolCall!.ToolName);
             Assert.Contains("/tmp/y", toolCall.ArgumentsJson);
             // 中间件后续:要么 ToolResult(unknown tool 错误)出现,要么模型收尾文本出现
             //   关键是 ToolCall 的 CallId 已在 callMeta,后续若 FunctionResultContent 进来能查到 name
@@ -227,7 +227,7 @@ namespace ClawCode.Tests.Tui
         [Fact]
         public async Task SendAsync_LeakedXML_走LeakedToolCallParser兜底_yield_失败ToolCall_ToolResult_AutoRetry()
         {
-            // 模型把工具调用泄漏成 native XML:<invoke name="ReadFile"><path>"..."</path></invoke>
+            // 模型把工具调用泄漏成 native XML:<invoke name="Read"><path>"..."</path></invoke>
             //   ClawCode.LeakedToolCallParser 剥 wrapper + 抓 invoke 块 + 合成 ToolCall chunk + 失败 ToolResult chunk
             //   末尾 yield AutoRetry 提示用户
             // SendAsyncRetryTests 已经覆盖详细路径,这里只断言:Leaked XML 触发 3 个事件 + retry message 写回 LLM
@@ -237,14 +237,14 @@ namespace ClawCode.Tests.Tui
                 {
                     new List<ChatResponseUpdate>
                     {
-                        new(ChatRole.Assistant, "<invoke name=\"ReadFile\"><path>\"/tmp/z\"</path></invoke>")
+                        new(ChatRole.Assistant, "<invoke name=\"Read\"><path>\"/tmp/z\"</path></invoke>")
                     },
                     // retry 后,模型转成正常 tool_calls(空工具集 → 报 unknown tool → 再调 LLM)
                     new List<ChatResponseUpdate>
                     {
                         new(ChatRole.Assistant, new AIContent[]
                         {
-                            new FunctionCallContent("c2", "ReadFile", new Dictionary<string, object?> { ["path"] = "/tmp/z" })
+                            new FunctionCallContent("c2", "Read", new Dictionary<string, object?> { ["path"] = "/tmp/z" })
                         })
                     }
                 })
@@ -254,9 +254,9 @@ namespace ClawCode.Tests.Tui
             var chunks = await SendAndCollect(agent, "read it");
 
             // 关键断言:Leaked XML 触发的事件流
-            Assert.Contains(chunks, c => c is AgentStreamChunk.ToolCall tc && tc.ToolName == "ReadFile");
+            Assert.Contains(chunks, c => c is AgentStreamChunk.ToolCall tc && tc.ToolName == "Read");
             Assert.Contains(chunks, c => c is AgentStreamChunk.ToolResult tr
-                && tr.ToolName == "ReadFile" && !tr.IsSuccess
+                && tr.ToolName == "Read" && !tr.IsSuccess
                 && tr.ResultText.Contains("Format Error"));
             Assert.Contains(chunks, c => c is AgentStreamChunk.AutoRetry);
             // retry 真的发生 → Calls >= 2

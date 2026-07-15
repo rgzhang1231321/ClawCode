@@ -133,10 +133,10 @@ namespace ClawCode.TUI
                 }
                 catch (Exception ex)
                 {
-                    // 完整异常信息:类型 + message + stack trace + inner exception 链
-                    //   生产 bug 不打印 stack trace 等于瞎修 —— ex.Message 永远是"Input string was not in a correct format"
-                    //   这种万能错误,没 stack trace 根本不知道哪一行抛的
-                    _display.RenderError($"未处理异常: {ex}");
+                    // LLM 相关异常(401/429/5xx/网络)走 LlmErrorFormatter 给友好消息(无 stack trace),
+                    //   其他异常保留完整 ToString()(开发期诊断需要 —— ex.Message 永远是万能错误,
+                    //   没 stack trace 根本不知道哪一行抛的)
+                    _display.RenderError(LlmErrorFormatter.Format(ex));
                 }
             }
             // 退出前最后一把保存:跟 /exit 走同一条路径
@@ -162,7 +162,27 @@ namespace ClawCode.TUI
                 _lastCheckpointAt = _messageCount;
             }
             await _display.RenderStreamingAsync(_agent.SendAsync(input, ct)).ConfigureAwait(false);
+            // Phase 5:ToolApprovalAgent 可能在流中挂起(InputRequest chunk,无 TurnComplete)
+            //   此时 agent.HasPendingInputRequest==true,等用户审批后再 ContinueAsync 恢复
+            //   一轮里可能多次审批(批量工具调用),所以用 while 直到 TurnComplete 才退
+            while (_agent.HasPendingInputRequest)
+            {
+                var pendingReq = await CapturePendingInputRequestAsync(ct).ConfigureAwait(false);
+                if (pendingReq is null)
+                {
+                    // 不应该到这里 -- HasPendingInputRequest 为 true 但流已经结束
+                    // 防御性 break,避免死循环
+                    break;
+                }
+                var response = await _display.ReadApprovalAsync(pendingReq, ct).ConfigureAwait(false);
+                await _display.RenderStreamingAsync(_agent.ContinueAsync(response, ct)).ConfigureAwait(false);
+            }
         }
+
+        // 从 stream 末尾缓存的 InputRequest chunk 抓出来给 ReadApprovalAsync
+        //   RenderStreamingAsync 把 InputRequest 渲染成卡片时同步缓存了 _lastPendingRequest
+        private Task<AgentStreamChunk.InputRequest?> CapturePendingInputRequestAsync(CancellationToken ct)
+            => _display.GetLastPendingInputRequestAsync(ct);
 
         // 内建 slash 命令分发;未知命令回显一行提示
         private async Task HandleCommandAsync(string input, CancellationToken ct)

@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 namespace ClawCode.TUI.Persistence
@@ -53,7 +55,12 @@ namespace ClawCode.TUI.Persistence
     // 不引入 System.Text.Json 的 Source Generator:SessionFile 字段少,反射性能够用
     public sealed class SessionStore
     {
-        private static readonly JsonSerializerOptions s_jsonOpts = new() { WriteIndented = true };
+        // Encoder 用 UnicodeRanges.All:CJK / emoji / RTL 不写 \uXXXX 转义,落盘后 grep + /sessions 读回都是原文
+        private static readonly JsonSerializerOptions s_jsonOpts = new()
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
+        };
 
         private readonly string _dir;
         private readonly int _maxSaved;

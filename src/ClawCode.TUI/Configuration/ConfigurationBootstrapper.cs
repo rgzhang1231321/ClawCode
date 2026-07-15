@@ -1,5 +1,8 @@
 ﻿using ClawCode.Core.Models;
 using Microsoft.Extensions.Configuration;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Unicode;
 
 namespace ClawCode.TUI.Configuration
 {
@@ -87,7 +90,19 @@ namespace ClawCode.TUI.Configuration
                         // FastModel:Web 工具二次摘要用的便宜模型
                         //   优先 env var LLM_FAST_MODEL(跟 Model 同样命名规则,容易记)
                         //   留空 → 程序内降级到 Model 字段
-                        FastModel = Environment.GetEnvironmentVariable("LLM_FAST_MODEL") ?? ""
+                        FastModel = Environment.GetEnvironmentVariable("LLM_FAST_MODEL") ?? "",
+                        // LLM 请求失败重试配置:默认 5 次重试 + 指数退避 + jitter
+                        //   覆盖 HttpRequestException(网络层)+ 协议层 429/5xx
+                        //   不覆盖 401/403/400/用户取消
+                        //   覆盖范围只主 Agent(Subagent / WebContentSummarizer 不挂)
+                        Retry = new
+                        {
+                            Enabled = true,
+                            MaxAttempts = 5,
+                            InitialDelayMs = 500,
+                            BackoffMultiplier = 2.0,
+                            MaxDelayMs = 30_000
+                        }
                     },
                     Workspace = new
                     {
@@ -129,9 +144,11 @@ namespace ClawCode.TUI.Configuration
                     McpServers = new Dictionary<string, McpServerConfig>()
                 };
 
-                var json = System.Text.Json.JsonSerializer.Serialize(defaultConfig, new System.Text.Json.JsonSerializerOptions
+                var json = JsonSerializer.Serialize(defaultConfig, new JsonSerializerOptions
                 {
-                    WriteIndented = true
+                    WriteIndented = true,
+                    // 用户注释里可能写中文示例,落盘不写 \uXXXX -- 跟 FileSystemMemoryStore / SessionStore 一致
+                    Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
                 });
                 File.WriteAllText(configPath, json);
                 Console.Error.WriteLine($"[配置] 已创建默认配置文件: {configPath}");

@@ -117,23 +117,6 @@ namespace ClawCode.Tests.Tools
         // Phase X:policy hook 测试 —— 跟 BashTool 同款 Deny/Allow/Ask 三态
         //   独立 5 个测试,覆盖 policy 与 approval 的协同
         // =====================================================================
-
-        [Fact]
-        public async Task Policy_Deny_直接Blocked_不写文件()
-        {
-            // Deny → 路径解析都不进,直接 [Blocked],文件不创建
-            var policy = new StubPolicy(CommandDecision.Deny("blocked by test rule"));
-            var tool = new WriteFileTool(workspaceRoot: _tempDir, approval: null, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "denied.txt");
-
-            var result = await tool.WriteFileAsync(file, "x");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Contains("write", result);
-            Assert.Contains("blocked by test rule", result);
-            Assert.False(File.Exists(file), "Deny 决策不应触发实际写入");
-        }
-
         [Fact]
         public async Task Policy_Allow_直通不问approval()
         {
@@ -151,88 +134,6 @@ namespace ClawCode.Tests.Tools
             Assert.Empty(approval.ApprovalCalls);
             Assert.Empty(approval.WorkspaceCalls);
         }
-
-        [Fact]
-        public async Task Policy_Ask_approval批准_继续写()
-        {
-            // Ask + approval=true → 进入写入流程
-            var approval = new FakeApprovalCallback { NextApprovalResult = true };
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var tool = new WriteFileTool(workspaceRoot: _tempDir, approval: approval, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "asked.txt");
-
-            var result = await tool.WriteFileAsync(file, "approved-content");
-
-            Assert.Contains("Successfully", result);
-            Assert.Equal("approved-content", File.ReadAllText(file));
-            // 应当记录一次 approval 调用(operation="write")
-            Assert.Single(approval.ApprovalCalls);
-            Assert.Equal("write", approval.ApprovalCalls[0].ToolName);
-        }
-
-        [Fact]
-        public async Task Policy_Ask_approval拒绝_返回Blocked()
-        {
-            // Ask + approval=false → [Blocked],文件不创建
-            var approval = new FakeApprovalCallback { NextApprovalResult = false };
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var tool = new WriteFileTool(workspaceRoot: _tempDir, approval: approval, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "asked-denied.txt");
-
-            var result = await tool.WriteFileAsync(file, "x");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Contains("user denied approval", result);
-            Assert.False(File.Exists(file), "用户拒绝 approval 后不应写入");
-        }
-
-        [Fact]
-        public async Task Policy_Ask_无approvalCallback_返回Blocked()
-        {
-            // Ask + approval=null → [Blocked](安全默认:没 callback 不能问 = 拒绝)
-            // 跟 BashTool 同款:Ask 没有 approval 时拒绝,不裸跑
-            var policy = new StubPolicy(CommandDecision.Ask("needs approval"));
-            var tool = new WriteFileTool(workspaceRoot: _tempDir, approval: null, strictMode: false, permissions: policy);
-            var file = Path.Combine(_tempDir, "no-callback.txt");
-
-            var result = await tool.WriteFileAsync(file, "x");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.Contains("no callback registered", result);
-            Assert.False(File.Exists(file));
-        }
-
-        [Fact]
-        public async Task Policy_null_默认AllowAllPolicy_Ask_无approval_Blocked()
-        {
-            // permissions=null → 内部 new AllowAllPolicy() → 所有命令 Ask → 没有 approval = [Blocked]
-            //   这跟 BashTool 的默认行为一致(安全默认:不配 policy 也不裸跑)
-            var tool = new WriteFileTool(workspaceRoot: _tempDir, approval: null, strictMode: false, permissions: null);
-            var file = Path.Combine(_tempDir, "default-policy.txt");
-
-            var result = await tool.WriteFileAsync(file, "x");
-
-            Assert.Contains("[Blocked]", result);
-            Assert.False(File.Exists(file));
-        }
-
-        [Fact]
-        public async Task Policy_Deny_优先于越界approval()
-        {
-            // 即使路径越界,policy.Deny 也应该先挡住,不调 approval
-            //   (代码顺序:policy check 在 path resolution 之前)
-            var approval = new FakeApprovalCallback();
-            var policy = new StubPolicy(CommandDecision.Deny("hard deny"));
-            var tool = new WriteFileTool(workspaceRoot: _tempDir, approval: approval, strictMode: false, permissions: policy);
-
-            var result = await tool.WriteFileAsync(_outsideFile, "x");
-
-            Assert.Contains("[Blocked]", result);
-            // policy Deny 路径不应调 approval(WorkspaceCalls 是越界审批,ApprovalCalls 是 policy Ask 审批)
-            Assert.Empty(approval.WorkspaceCalls);
-            Assert.Empty(approval.ApprovalCalls);
-        }
-
         // =====================================================================
         // Phase Y 改进 1:SensitivePathMatcher —— 写敏感路径(content-based)审批
         // =====================================================================

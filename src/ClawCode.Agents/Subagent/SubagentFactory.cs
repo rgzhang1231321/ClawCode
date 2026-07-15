@@ -60,7 +60,7 @@ namespace ClawCode.Agents.Subagent
         private const string ReadOnlyBasePrompt =
 @"你是一个只读子 agent(subagent),被主 agent 临时拉起来探索/汇总信息。
 你的行为准则:
-- 你**只能**调用只读工具(ReadFile / Glob / Grep / Explore),**绝对不能**修改任何文件、不能执行 shell 命令、不能调用网络工具。
+- 你**只能**调用只读工具(Read / Glob / Grep / Explore),**绝对不能**修改任何文件、不能执行 shell 命令、不能调用网络工具。
 - 你的任务是**给主 agent 提供一个结构化摘要**作为最终输出,**不是**跟用户对话。
 - 最终回复必须是紧凑的纯文本:先一句话结论(回答主 agent 的问题),然后是支持该结论的关键事实/文件路径/行号。**不要**包含如「如需进一步帮助请联系」这类废话。
 - 工具调用必须有目的:别用 1-2 个工具就能答的问题调 8 次工具。如果一次 ReadFile 看不到,改用 offset/limit 分页或者 grep 定位行号。
@@ -68,7 +68,7 @@ namespace ClawCode.Agents.Subagent
 - **不要**在最终回复里重复工具输出(那只是你用来推理的中间结果,不是给主 agent 的报告)。
 
 只读工具列表(白名单,以下工具一定可用,其他都不在):
-- ReadFile(path, [offset], [limit]):读文件,默认前 2000 行,可用 offset/limit 翻页
+- Read(path, [offset], [limit]):读文件,默认前 2000 行,可用 offset/limit 翻页
 - Glob(pattern, [path]):按文件名 glob 找文件(支持 ** / * / ?)
 - Grep(pattern, [path], [includePattern], [outputMode], [contextLines]):按 regex 搜文件内容
 - Explore(action, path, [symbol]):tree-sitter AST 视图(action=outline/class/function/references),读 C# 文件结构省 context
@@ -81,7 +81,7 @@ namespace ClawCode.Agents.Subagent
         private readonly bool _includeDetailedErrors;
 
         /// <summary>
-        /// 构造子 agent 工厂。**工厂本身无状态**(只是缓存了 chatClient),可被多个 TaskTool 共享。
+        /// 构造子 agent 工厂。**工厂本身无状态**(只是缓存了 chatClient),可被多个 SubagentTool 共享。
         /// </summary>
         /// <param name="chatClient">主 agent 共享的 IChatClient(共享 HTTP 连接)。必传。</param>
         /// <param name="trace">可选,工厂会在每个子 agent 启动/结束 publish trace 事件(TUI 面板可见)。</param>
@@ -150,7 +150,7 @@ namespace ClawCode.Agents.Subagent
             var agentOptions = new ChatClientAgentOptions
             {
                 Id = null,                                  // 不强制固定 id(每次新实例)
-                Name = config.Name ?? "Subagent",           // 默认 "Subagent";TaskBatch 传 "Subagent-N/M" 以便 trace 区分
+                Name = config.Name ?? "Subagent",           // 默认 "Subagent";SubagentBatch 传 "Subagent-N/M" 以便 trace 区分
                 Description = "Isolated read-only subagent for delegated investigation.",
 
                 ChatOptions = chatOptions,
@@ -215,7 +215,7 @@ namespace ClawCode.Agents.Subagent
     /// <param name="Workspace">WorkspaceContext,空 = 默认(无 owner / project / tags)。</param>
     /// <param name="MaxIterations">工具调用轮数上限,默认 8。&lt;=0 用 SubagentFactory.DefaultMaxIterations。</param>
     /// <param name="Timeout">单次 RunAsync 总超时,默认 60s。null = 不超时(等 MAF 内部流结束)。</param>
-    /// <param name="Name">子 agent 名字(用于 trace 事件标识)。null = "Subagent"。TaskBatch 派多个并发子 agent 时传 "Subagent-N/M" 以便区分。</param>
+    /// <param name="Name">子 agent 名字(用于 trace 事件标识)。null = "Subagent"。SubagentBatch 派多个并发子 agent 时传 "Subagent-N/M" 以便区分。</param>
     public sealed record SubagentConfig(
         string WorkspaceRoot,
         IFrameworkApprovalCallback? Approval = null,

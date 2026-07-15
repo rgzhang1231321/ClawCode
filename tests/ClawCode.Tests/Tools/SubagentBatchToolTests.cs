@@ -15,8 +15,8 @@ using System.Threading.Tasks;
 namespace ClawCode.Tests.Tools
 {
     /// <summary>
-    /// TaskBatchTool 单元测试 —— Phase 3。
-    /// 验证主 agent 调 TaskBatch(tasks) 时的批量并发派发行为:
+    /// SubagentBatchTool 单元测试 —— Phase 3。
+    /// 验证主 agent 调 SubagentBatch(tasks) 时的批量并发派发行为:
     ///   1) 全成功路径:3 个子 agent 并发跑,header 显示 "3 succeeded"
     ///   2) 部分失败:1 个抛异常 + 2 个成功,header 显示 "2 succeeded, 1 failed"
     ///   3) 单个超时:BlockingFakeChatClient + 短 Timeout,失败段标 [Failed]
@@ -28,7 +28,7 @@ namespace ClawCode.Tests.Tools
     ///   9) trace 事件:3 个子 agent 并发,ToolInvoking 事件 ToolName 各不相同
     /// 不绕 AIFunction 反射层,直接调 RunBatchAsync。
     /// </summary>
-    public class TaskBatchToolTests
+    public class SubagentBatchToolTests
     {
         // ============================================================================
         // 1) 全成功路径
@@ -42,7 +42,7 @@ namespace ClawCode.Tests.Tools
             chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, "result-3")));
 
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentBatchTool(factory, TimeSpan.FromSeconds(60));
 
             var tasks = new List<BatchTask>
             {
@@ -77,7 +77,7 @@ namespace ClawCode.Tests.Tools
             chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok-2")));
 
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentBatchTool(factory, TimeSpan.FromSeconds(60));
 
             var tasks = new List<BatchTask>
             {
@@ -105,7 +105,7 @@ namespace ClawCode.Tests.Tools
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
             // 短 Timeout:SubagentHandle 内部 cts.CancelAfter(100ms) 触发,
             //   返 [Subagent timed out after 100ms]
-            var tool = new TaskBatchTool(factory, TimeSpan.FromMilliseconds(100));
+            var tool = new SubagentBatchTool(factory, TimeSpan.FromMilliseconds(100));
 
             var tasks = new List<BatchTask>
             {
@@ -129,7 +129,7 @@ namespace ClawCode.Tests.Tools
         {
             var chat = new ConcurrentFakeChatClient();
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory);
+            var tool = new SubagentBatchTool(factory);
 
             var result = await tool.RunBatchAsync(new List<BatchTask>());
 
@@ -146,7 +146,7 @@ namespace ClawCode.Tests.Tools
         {
             var chat = new ConcurrentFakeChatClient();
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory);
+            var tool = new SubagentBatchTool(factory);
 
             var tasks = new List<BatchTask>
             {
@@ -173,7 +173,7 @@ namespace ClawCode.Tests.Tools
         {
             var chat = new ConcurrentFakeChatClient();
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory);
+            var tool = new SubagentBatchTool(factory);
 
             var tasks = new List<BatchTask>
             {
@@ -208,7 +208,7 @@ namespace ClawCode.Tests.Tools
             chat.EnqueueResponse(new ChatResponse(new ChatMessage(ChatRole.Assistant, "r3")));
 
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentBatchTool(factory, TimeSpan.FromSeconds(60));
 
             var tasks = new List<BatchTask>
             {
@@ -236,10 +236,10 @@ namespace ClawCode.Tests.Tools
         {
             // 3 个子 agent 都阻塞,100ms 后外部 ct 取消
             //   SubagentHandle 内部 linked cts 也取消 → Task.Delay 抛 OCE → catch 返 [Subagent cancelled]
-            //   或者外层 try/catch 兜底返 [Error] TaskBatch tool failed
+            //   或者外层 try/catch 兜底返 [Error] SubagentBatch tool failed
             var chat = new BlockingFakeChatClient { BlockUntilCancelled = true };
             var factory = new SubagentFactory(chat, new FakeFrameworkTrace());
-            var tool = new TaskBatchTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentBatchTool(factory, TimeSpan.FromSeconds(60));
 
             var tasks = new List<BatchTask>
             {
@@ -272,7 +272,7 @@ namespace ClawCode.Tests.Tools
 
             var trace = new FakeFrameworkTrace();
             var factory = new SubagentFactory(chat, trace);
-            var tool = new TaskBatchTool(factory, TimeSpan.FromSeconds(60));
+            var tool = new SubagentBatchTool(factory, TimeSpan.FromSeconds(60));
 
             var tasks = new List<BatchTask>
             {
@@ -298,12 +298,12 @@ namespace ClawCode.Tests.Tools
         }
 
         // ============================================================================
-        // 测试用 fake(跟 TaskToolTests 里的风格一致,private 嵌套类)
+        // 测试用 fake(跟 SubagentToolTests 里的风格一致,private 嵌套类)
         // ============================================================================
 
-        // 线程安全的 FakeChatClient 变体 —— 用于 TaskBatch 并发场景
+        // 线程安全的 FakeChatClient 变体 —— 用于 SubagentBatch 并发场景
         //   FakeChatClient.Calls 是 List<>,NonStreamingResponses 是 Queue<>,都不是线程安全的
-        //   TaskBatch 一次起 3 个并发子 agent,共享一个 IChatClient,所以需要并发安全版本
+        //   SubagentBatch 一次起 3 个并发子 agent,共享一个 IChatClient,所以需要并发安全版本
         //   用 ConcurrentQueue + ConcurrentBag 保证入队/出队/记录调用都原子
         private sealed class ConcurrentFakeChatClient : IChatClient
         {
@@ -353,7 +353,7 @@ namespace ClawCode.Tests.Tools
             public void Dispose() { }
         }
 
-        // 跟 TaskToolTests.cs 里的 ThrowingFakeChatClient 等价 —— 永远抛异常
+        // 跟 SubagentToolTests.cs 里的 ThrowingFakeChatClient 等价 —— 永远抛异常
         //   原样 copy,没改逻辑(只读字段不改字段,实际线程安全)
         private sealed class ThrowingFakeChatClient : IChatClient
         {
@@ -388,7 +388,7 @@ namespace ClawCode.Tests.Tools
             }
         }
 
-        // 跟 TaskToolTests.cs 里的 BlockingFakeChatClient 等价 —— 阻塞到 ct 取消
+        // 跟 SubagentToolTests.cs 里的 BlockingFakeChatClient 等价 —— 阻塞到 ct 取消
         //   原样 copy,没改逻辑(只读字段不改字段,实际线程安全)
         private sealed class BlockingFakeChatClient : IChatClient
         {

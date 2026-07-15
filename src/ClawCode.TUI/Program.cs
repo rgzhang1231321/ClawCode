@@ -33,6 +33,17 @@ namespace ClawCode.TUI
     {
         private static async Task<int> Main(string[] args)
         {
+            // ============== 0. 控制台编码(必须在第一行,先于任何 Console.Error.WriteLine)==============
+            // 中文 Windows CMD 默认 codepage 936(GBK),Spectre.Console 输出 CJK / emoji 会乱码
+            //   显式 UTF-8 后,后续 Console.Error.WriteLine("[错误] LLM.ApiKey 未配置...") 也能正常显示
+            //   try/catch 吞异常:某些终端(管道 / 重定向)不支持改编码,不能因此阻断启动
+            try
+            {
+                Console.OutputEncoding = System.Text.Encoding.UTF8;
+                Console.InputEncoding = System.Text.Encoding.UTF8;
+            }
+            catch { /* broken terminal - don't block startup */ }
+
             // ============== 1. 配置加载 + ApiKey 验证 ==============
             var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             var configDir = Path.Combine(userProfile, ".clawcode");
@@ -90,7 +101,14 @@ namespace ClawCode.TUI
             //   开发期可设 "Debug": { "IncludeDetailedErrors": true } 打开
             //   或 env var: $env:DEBUG__INCLUDE_DETAILED_ERRORS=true
             var includeDetailedErrors = appConfig.Debug.IncludeDetailedErrors;
-            var factory = new AgentFactory(chatClient, trace, approvalCallback, includeDetailedErrors);
+            // LLM 重试配置:appConfig.LLM.Retry 默认 new()(LLMConfig 字段 init = new()),null 时兜底再 new()
+            //   覆盖范围只主 Agent(Subagent / WebContentSummarizer 各自有降级路径)
+            var retryConfig = appConfig.LLM.Retry ?? new LlmRetryConfig();
+            // Phase 4:TodoStore 单例 -- TodoWriteTool(写)+ ClawCode(读,每轮 reminder)共享同一份
+            //   TodoWrite 改 store,下一轮 SendAsync 从 store 读出全量,拼成 <system-reminder> 注入 LLM
+            //   跟 ChatLoop 生命周期一致(进程内,不持久化)
+            var todoStore = new TodoStore();
+            var factory = new AgentFactory(chatClient, trace, approvalCallback, includeDetailedErrors, retryConfig: retryConfig, todoStore: todoStore);
 
             // ============== 6. 造 AgentConfig(含 tools) ==============
             // workspaceRoot 优先用配置文件的,空则用当前目录
@@ -160,17 +178,23 @@ namespace ClawCode.TUI
             allTools.Add(AIFunctionFactory.Create(new ClawCode.TUI.Tools.AskUserQuestionTool().AskUserQuestionAsync));
             allTools.Add(AIFunctionFactory.Create(new ClawCode.TUI.Tools.PushNotificationTool().PushNotificationAsync));
 
-            // ============== 6.4.5 Phase 18:Task 工具(隔离子 agent) ==============
+            // ============== 6.4.5 Phase 18:Subagent 工具(隔离子 agent) ==============
             //   SubagentFactory 共享主 agent 的 chatClient(同底层 HTTP 连接) + trace(子 agent 事件能上 trace panel)
-            //   Task 工具走 ReadOnlyToolSet(只读工具白名单),子 agent 不能写文件/执行 shell
+            //   Subagent 工具走 ReadOnlyToolSet(只读工具白名单),子 agent 不能写文件/执行 shell
             //   配默认 60s timeout,防止子 agent 跑飞挂住主 agent
             //   includeDetailedErrors 走主配置开关(跟主 agent 一致,默认 false)
             var subagentFactory = new SubagentFactory(chatClient, trace, includeDetailedErrors);
-            allTools.Add(TaskTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
-            // Phase 18.x:TaskBatch 工具(并发批量派发只读子 agent)
+            allTools.Add(SubagentTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
+            // Phase 18.x:SubagentBatch 工具(并发批量派发只读子 agent)
             //   复用同一个 subagentFactory(共享 chatClient + trace),不 new 第二个
-            //   跟 TaskTool 共用 ReadOnlyToolSet(子 agent 工具白名单),区别只是并发跑 + 给每个传唯一 Name
-            allTools.Add(TaskBatchTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
+            //   跟 SubagentTool 共用 ReadOnlyToolSet(子 agent 工具白名单),区别只是并发跑 + 给每个传唯一 Name
+            allTools.Add(SubagentBatchTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
+
+            // ============== 6.4.6 Phase 4:TodoWrite 工具(任务清单管理) ==============
+            //   覆盖式更新 todo 列表,ClawCode 在下一轮 SendAsync 自动注入 <system-reminder>
+            //   todoStore 跟 SubagentFactory 同款:单例,跟 ChatLoop 生命周期一致
+            //   注入点:agentFactory 已在 Section 5 new 时拿到同一份 todoStore(透传给 ClawCode)
+            allTools.Add(TodoWriteTool.Create(todoStore));
 
             // ============== 6.5 加载 MCP 工具(启动期一次性) ==============
             // McpServers 是 Dictionary<string, McpServerConfig>,key 是 server 名字
