@@ -2,6 +2,7 @@ using ClawCode.Agents;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
 using ClawCode.Host;
+using ClawCode.Host.Ipc;
 using ClawCode.TUI.Approval;
 using ClawCode.TUI.Rendering;
 using Microsoft.Extensions.AI;
@@ -9,6 +10,7 @@ using Spectre.Console;
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace ClawCode.TUI
 {
@@ -31,6 +33,16 @@ namespace ClawCode.TUI
     {
         private static async Task<int> Main(string[] args)
         {
+            // ============== -1. IPC 模式分支(Phase 3)==============
+            // 检测 --ipc stdio 或 --ipc=stdio -- 走完全独立的 IPC 装配路径,不依赖 Spectre / 控制台
+            //   必须在其他配置/装配之前分流,避免不小心去读 stdin 触发阻塞
+            //   IPC 模式所有诊断日志走 stderr;stdout 严格只走 NDJSON
+            //   (注意:IPC 模式不修改 Console.InputEncoding -- 改 stdio 编码会跟 piped binary 不兼容)
+            if (IsIpcMode(args))
+            {
+                return await RunIpcModeAsync().ConfigureAwait(false);
+            }
+
             // ============== 0. 控制台编码(必须在第一行,先于任何 Console.Error.WriteLine)==============
             // 中文 Windows CMD 默认 codepage 936(GBK),Spectre.Console 输出 CJK / emoji 会乱码
             //   显式 UTF-8 后,后续 Console.Error.WriteLine("[错误] LLM.ApiKey 未配置...") 也能正常显示
@@ -120,6 +132,106 @@ namespace ClawCode.TUI
             finally
             {
                 await chatLoop.DisposeAsync().ConfigureAwait(false);
+                await host.DisposeAsync().ConfigureAwait(false);
+            }
+            return 0;
+        }
+
+        // ============================================================
+        // Phase 3:IPC 模式分支(--ipc stdio)
+        // ============================================================
+
+        /// <summary>
+        /// 检测 args 是否带 --ipc(或 --ipc=stdio):true = 走 IPC 模式,false = 走 TUI 模式。
+        /// </summary>
+        private static bool IsIpcMode(string[] args)
+        {
+            if (args is null || args.Length == 0) return false;
+            foreach (var a in args)
+            {
+                if (string.IsNullOrEmpty(a)) continue;
+                // --ipc 或 --ipc stdio 或 --ipc=stdio 都触发 IPC 模式
+                if (a == "--ipc" || a == "--ipc=stdio" || a == "--ipc=stdio")
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Phase 3:IPC 模式入口 -- 完全独立于 TUI 装配路径,不依赖 Spectre / Console(除了 stderr 诊断)。
+        /// 严格按 docs/ipc-protocol.md §8.1 启动流程:
+        ///   1. 装配 BuiltHost(走 AgentHost.BuildAsync,跟 TUI 共用)
+        ///   2. 构造 IPC 专属组件(IpcProtocolReader / Writer / SourceCache / PendingResponsePool / IpcChatRenderer / IpcApprovalCallback)
+        ///   3. 装配 IpcLoop,跑主循环(stdin 读 -> 路由 -> stdout NDJSON)
+        ///   4. 兜底 dispose:顺序跟 TUI 一致(ipcLoop -> host)
+        /// </summary>
+        private static async Task<int> RunIpcModeAsync()
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var configDir = Path.Combine(userProfile, ".clawcode");
+
+            // IPC 专属装配:trace + workspaceAccess + approvalCallback(IpcApprovalCallback)
+            //   跟 TUI 共用 BuiltHost,但 approvalCallback / planApprovalCallback 是 IPC 自己的
+            //   不传 AskUserQuestion / PushNotification(它们依赖 console,IPC 模式不能用)
+            IFrameworkTrace trace = new FrameworkTrace();
+            var workspaceAccess = new WorkspaceAccessSession();
+
+            // IPC 专属的 writer / reader / pool / source cache(都通过这些实例串联审批流)
+            var writer = new IpcProtocolWriter();
+            var reader = new IpcProtocolReader();
+            var sourceCache = new SourceCache();
+            var approvalPool = new PendingResponsePool<Microsoft.Extensions.AI.AIContent>();
+            var commandApprovalPool = new PendingResponsePool<bool>();
+
+            // IPC 专属 renderer + approval callback(走 NDJSON 双向)
+            var renderer = new IpcChatRenderer(writer, sourceCache, approvalPool);
+            var approvalCallback = new IpcApprovalCallback(
+                workspaceAccess, trace, writer, commandApprovalPool);
+            var planApprovalCallback = new IpcPlanApprovalCallback(trace);
+
+            BuiltHost host;
+            try
+            {
+                host = await AgentHost.BuildAsync(
+                    new AgentHostOptions(
+                        ConfigDir: configDir,
+                        Trace: trace,
+                        ApprovalCallback: approvalCallback,
+                        PlanApprovalCallback: planApprovalCallback,
+                        WorkspaceAccess: workspaceAccess,
+                        ExtraTools: null,           // IPC 不传 TUI 专属工具
+                        UserProfile: userProfile),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                // ApiKey 未配置等启动期错误:走 stderr(不能走 stdout,会破坏 NDJSON 协议)
+                Console.Error.WriteLine("[fatal] " + ex.Message);
+                return 1;
+            }
+
+            var ipcLoop = new IpcLoop(
+                host, reader, writer, sourceCache,
+                approvalPool, commandApprovalPool, renderer);
+
+            // Ctrl+C 转 cts(跟 TUI 一致),让 IpcLoop 能优雅退出
+            //   注意:IPC 模式不写 AnsiConsole.MarkupLine -- stdout 严禁人类日志
+            var cts = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = true;
+                cts.Cancel();
+            };
+
+            try
+            {
+                await ipcLoop.RunAsync(cts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                await ipcLoop.DisposeAsync().ConfigureAwait(false);
                 await host.DisposeAsync().ConfigureAwait(false);
             }
             return 0;
