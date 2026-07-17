@@ -242,6 +242,8 @@ namespace ClawCode.Host.Ipc
             try
             {
                 EnsureAgent();
+                // Phase 6:trace 编辑器上下文(暂时不用,但不报错 -- stderr 走诊断日志,不混 stdout)
+                TraceSendContext(req);
                 _sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var stream = _agent!.SendAsync(req.Message, _sendCts.Token);
                 await _renderer.RenderStreamingAsync(stream, _sendCts.Token).ConfigureAwait(false);
@@ -274,6 +276,26 @@ namespace ClawCode.Host.Ipc
                 _sendCts?.Dispose();
                 _sendCts = null;
             }
+        }
+
+        /// <summary>
+        /// Phase 6:把 SendRequest.Context 摘要写到 stderr(诊断日志,对齐 §1.5 stderr 用途)。
+        /// CLI 暂时不消费 context 内容,只确认协议能正确反序列化。
+        /// 后续 phase 可基于 context.activeFile / selection 给 LLM 提示。
+        /// </summary>
+        private void TraceSendContext(SendRequest req)
+        {
+            if (req.Context is null)
+            {
+                Console.Error.WriteLine("[IpcLoop] send: no editor context");
+                return;
+            }
+            var ctx = req.Context;
+            var sel = ctx.Selection is null
+                ? "(none)"
+                : $"L{ctx.Selection.StartLine}-L{ctx.Selection.EndLine} ({ctx.Selection.Text.Length}c)";
+            Console.Error.WriteLine(
+                $"[IpcLoop] send context: activeFile={ctx.ActiveFile ?? "(none)"} languageId={ctx.LanguageId ?? "(none)"} selection={sel} diagnostics={ctx.Diagnostics?.Length ?? 0} referencedFiles={ctx.ReferencedFiles?.Length ?? 0}");
         }
 
         private async Task HandleApproveAsync(ApproveRequest req, CancellationToken ct)

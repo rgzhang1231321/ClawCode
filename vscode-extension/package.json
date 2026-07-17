@@ -1,0 +1,136 @@
+{
+  "name": "clawcode",
+  "displayName": "ClawCode",
+  "description": "ClawCode AI agent 集成 -- 在 VSCode 里驱动 ClawCode CLI 完成 coding 任务。",
+  "version": "0.1.0",
+  "publisher": "clawcode",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "categories": [
+    "Other",
+    "Machine Learning",
+    "Chat"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "clawcode",
+          "title": "ClawCode",
+          "icon": "media/claw-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "clawcode": [
+        {
+          "type": "webview",
+          "id": "clawcode.chatView",
+          "name": "Chat",
+          "icon": "media/claw-icon.svg",
+          "contextualTitle": "ClawCode Chat",
+          "visibility": "visible"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "clawcode.restartCli",
+          "when": "view == clawcode.chatView",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "clawcode.sendSelection",
+          "when": "editorHasSelection && editorTextFocus",
+          "group": "clawcode@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "clawcode.sendSelection",
+          "when": "editorHasSelection"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "clawcode.sendSelection",
+        "key": "ctrl+alt+enter",
+        "mac": "cmd+alt+enter",
+        "when": "editorTextFocus && editorHasSelection"
+      }
+    ],
+    "commands": [
+      {
+        "command": "clawcode.openChat",
+        "title": "ClawCode: Open Chat",
+        "category": "ClawCode"
+      },
+      {
+        "command": "clawcode.restartCli",
+        "title": "ClawCode: Restart CLI",
+        "category": "ClawCode",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "clawcode.sendSelection",
+        "title": "ClawCode: Send Selection to Chat",
+        "category": "ClawCode"
+      }
+    ],
+    "configuration": {
+      "title": "ClawCode",
+      "properties": {
+        "clawcode.executablePath": {
+          "type": "string",
+          "default": "clawcode",
+          "markdownDescription": "ClawCode CLI 可执行文件路径。默认 `clawcode`(依赖 PATH)。可填绝对路径如 `d:\\code\\ClawCode\\build\\bin\\clawcode.exe`。"
+        },
+        "clawcode.requestTimeoutMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 1000,
+          "markdownDescription": "单次 IPC 请求超时(毫秒)。默认 60 秒。LLM 调用可能慢,不建议设太小。"
+        },
+        "clawcode.restartMaxAttempts": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 10,
+          "markdownDescription": "CLI 崩溃后最大重启次数(指数退避 1s -> 2s -> 4s)。超过后停止重启,提示用户介入。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node ./out/test/runTest.js"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.6",
+    "@types/node": "^18.19.0",
+    "@types/vscode": "^1.85.0",
+    "mocha": "^10.2.0",
+    "typescript": "^5.3.0"
+  }
+}

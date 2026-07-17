@@ -196,29 +196,72 @@ JSON 示例：
 
 发送一条用户消息，触发一轮 agent 流式输出。CLI 会陆续推 `chunk` 事件，最终以 `chunk` `kind:"turn_complete"` 或 `chunk` `kind:"input_request"` 结束（后者需 `approve` 恢复）。
 
+> **Phase 6 协议扩展**（向后兼容）：
+> - `context` 字段从 3 个子字段扩展到 5 个，新增 `diagnostics` / `referencedFiles`（均 optional）
+> - `context.selection` 从 string 升级为结构化对象 `{ text, startLine, endLine }`
+> - 协议版本号保持 `1`（旧插件不带 `context` 字段时 CLI 仍正常处理，`Context` 反序列化为 `null`）
+> - CLI 端 Phase 6 仅做 trace 诊断，不消费 `context` 内容；后续 phase 可基于 `context.activeFile` / `selection` 给 LLM 提示
+
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `id` | string | 是 | 请求 ID |
 | `type` | string | 是 | 固定 `"send"` |
 | `message` | string | 是 | 用户输入的原文（不裁剪，CLI 不做 trim） |
-| `context` | object | 否 | 编辑器上下文，可选 |
+| `context` | object | 否 | 编辑器上下文，可选（Phase 6 起结构见下表） |
 | `context.activeFile` | string | 否 | 当前打开文件的绝对路径 |
 | `context.languageId` | string | 否 | 语言标识（如 `"csharp"` / `"python"`，VSCode languageId） |
-| `context.selection` | string | 否 | 选中文本（可为空串表示光标位置无选区） |
+| `context.selection` | object | 否 | 选区对象（Phase 6 起为 `{ text, startLine, endLine }`，旧 string 格式已废弃） |
+| `context.selection.text` | string | 是 | 选中文本（空串表示光标位置无选区） |
+| `context.selection.startLine` | int | 是 | 选区起始行（1-indexed，包含） |
+| `context.selection.endLine` | int | 是 | 选区结束行（1-indexed，包含） |
+| `context.diagnostics` | array | 否 | 当前文件诊断条目（最多 10 条，errors 优先），Phase 6 新增 |
+| `context.diagnostics[].severity` | string | 是 | `"error"` / `"warning"` / `"info"` / `"hint"` |
+| `context.diagnostics[].message` | string | 是 | 诊断消息原文 |
+| `context.diagnostics[].source` | string | 否 | 来源（如 `"typescript"` / `"eslint"`） |
+| `context.diagnostics[].startLine` | int | 否 | 起始行（1-indexed） |
+| `context.diagnostics[].startColumn` | int | 否 | 起始列（1-indexed） |
+| `context.diagnostics[].code` | string | 否 | 诊断 code（如 `"TS2304"`） |
+| `context.referencedFiles` | string[] | 否 | 用户消息里 `@file:path` 解析出的绝对路径列表，Phase 6 新增 |
 
-JSON 示例：
+JSON 示例（Phase 6 完整 context）：
 ```json
 {
   "id": "req-send-001",
   "type": "send",
-  "message": "帮我加一个 IPC 协议文档",
+  "message": "看一下这段代码 @file:src/foo.ts",
   "context": {
     "activeFile": "d:\\code\\ClawCode\\docs\\ipc-protocol.md",
     "languageId": "markdown",
-    "selection": ""
+    "selection": {
+      "text": "## 3.2 send",
+      "startLine": 195,
+      "endLine": 195
+    },
+    "diagnostics": [
+      {
+        "severity": "error",
+        "message": "Cannot find name 'foo'",
+        "source": "typescript",
+        "startLine": 10,
+        "startColumn": 6,
+        "code": "TS2304"
+      }
+    ],
+    "referencedFiles": ["d:\\code\\ClawCode\\src\\foo.ts"]
   }
 }
 ```
+
+JSON 示例（无 context，向后兼容旧插件）：
+```json
+{"id":"req-send-001","type":"send","message":"你好"}
+```
+
+Phase 6 注入策略（插件端 ClawCode VSCode 扩展实现）：
+- 用户在 webview 输入框点发送 -> 自动注入 `activeFile` / `languageId` / `selection`
+- 用户消息含 `@file:path` -> 解析为绝对路径填 `referencedFiles`（不读文件内容）
+- 当前文件有诊断 -> 收集最多 10 条（errors 优先）填 `diagnostics`
+- `clawcode.sendSelection` 命令（Ctrl+Alt+Enter / macOS Cmd+Alt+Enter）-> 把当前选区作为 `message`，自动注入 `context`
 
 ### 3.3 cancel
 

@@ -1,0 +1,645 @@
+/**
+ * Phase 4 + 5:webview 端聊天 UI 逻辑。
+ *
+ * 流程:
+ *   1. 加载完成后通过 acquireVsCodeApi 拿到 vscode 引用
+ *   2. 监听 message 事件(来自 extension host)更新 DOM
+ *   3. 用户点发送按钮 -> postMessage({kind:'send', message}) 给 extension host
+ *
+ * 渲染规则:
+ *   - chunk kind=text -> 追加到当前 agent 消息气泡
+ *   - chunk kind=reasoning -> 折叠展示(Phase 4 简化为前置"思考:"前缀)
+ *   - chunk kind=tool_call -> Phase 5:卡片化展示(工具名 + 参数摘要 + View Diff 按钮)
+ *   - chunk kind=tool_result -> 显示工具结果
+ *   - chunk kind=usage -> 显示 token 用量(底部状态)
+ *   - chunk kind=turn_complete -> 关闭 streaming 光标,允许再次发送
+ *   - chunk kind=auto_retry -> 显示 "[Auto-Retry]" 提示
+ *   - chunk kind=input_request -> Phase 5:不再渲染(由 approval_card 消息渲染审批卡片)
+ *   - approval_card -> Phase 5:展示审批卡片(工具名 + 参数 + Approve/Always/Deny 按钮)
+ *   - tool_call_card -> Phase 5:展示工具调用卡片(独立于 chunk.tool_call 透传)
+ *   - approval_resolved -> Phase 5:更新审批卡片状态(已批准/已拒绝/错误)
+ *   - state -> 更新状态条
+ *
+ * 状态机(approval_card):
+ *   pending -> 用户点按钮 -> 本地乐观更新(禁用按钮 + 显示"已批准"/"已拒绝")
+ *                         -> postMessage({kind:'approve', ...}) 给 host
+ *   pending -> approval_resolved outcome=error -> 恢复 pending 态(允许重试)
+ */
+
+// @ts-nocheck -- webview 环境,VSCode 注入 acquireVsCodeApi 全局
+declare function acquireVsCodeApi(): {
+    postMessage(msg: unknown): void;
+};
+
+const vscode = acquireVsCodeApi();
+
+// DOM 引用
+const messagesEl = document.getElementById('messages');
+const statusEl = document.getElementById('status');
+const contextStatusEl = document.getElementById('contextStatus');
+const inputEl = document.getElementById('input') as HTMLTextAreaElement;
+const sendBtn = document.getElementById('sendBtn') as HTMLButtonElement;
+const cancelBtn = document.getElementById('cancelBtn') as HTMLButtonElement;
+const resetBtn = document.getElementById('resetBtn') as HTMLButtonElement;
+const composerEl = document.getElementById('composer') as HTMLFormElement;
+
+// 状态
+let currentAgentMsgEl = null; // 当前 agent 消息气泡(用于流式追加)
+let isStreaming = false;       // 是否正在流式输出中
+
+// Phase 5:审批卡片状态 -- requestId -> { cardEl, status }
+// status: 'pending' | 'approved' | 'denied' | 'error'
+const approvalCards = new Map();
+
+// ============================================================
+// 出站:webview -> extension host
+// ============================================================
+
+function postSend(message) {
+    if (!message || !message.trim()) return;
+    vscode.postMessage({ kind: 'send', message });
+    // 立即在 UI 上展示用户消息(不等回执,降低感知延迟)
+    appendUserMessage(message);
+    inputEl.value = '';
+    setStreaming(true);
+}
+
+function postCancel() {
+    vscode.postMessage({ kind: 'cancel' });
+}
+
+function postReset() {
+    vscode.postMessage({ kind: 'reset' });
+    // 清空消息区
+    messagesEl.innerHTML = '';
+    currentAgentMsgEl = null;
+    approvalCards.clear();
+}
+
+// Phase 5:用户点审批按钮 -- 本地乐观更新 + postMessage
+function postApprove(requestId, decision) {
+    const entry = approvalCards.get(requestId);
+    if (!entry || entry.status !== 'pending') {
+        // 防重复点击 -- 已 resolved 的卡片忽略
+        return;
+    }
+    // 本地乐观更新:立即禁用按钮 + 显示状态
+    const outcome = decision === 'deny' ? 'denied' : 'approved';
+    const label = decision === 'deny' ? '已拒绝' : (decision === 'always' ? '已永久批准' : '已批准');
+    entry.status = outcome;
+    updateApprovalCardUi(requestId, outcome, label);
+    // 通知 host
+    vscode.postMessage({ kind: 'approve', requestId, decision });
+}
+
+// Phase 5:用户点 View Diff 按钮 -- 通知 host 调 vscode.diff
+function postViewDiff(toolName, argsJson) {
+    vscode.postMessage({ kind: 'view_diff', toolName, argsJson });
+}
+
+// ============================================================
+// 入站:extension host -> webview
+// ============================================================
+
+window.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.kind) {
+        case 'state':
+            updateStatus(msg.state);
+            break;
+        case 'hello_ack':
+            onHelloAck(msg.snapshot);
+            break;
+        case 'chunk':
+            onChunk(msg.chunk);
+            break;
+        case 'result':
+            onResult(msg.result);
+            break;
+        case 'error':
+            onError(msg.error);
+            break;
+        case 'stderr':
+            // Phase 4 不在 UI 上展示 stderr,可在 Output Channel 看
+            break;
+        case 'approval_card':
+            onApprovalCard(msg.card);
+            break;
+        case 'tool_call_card':
+            onToolCallCard(msg.card);
+            break;
+        case 'approval_resolved':
+            onApprovalResolved(msg.requestId, msg.outcome, msg.message);
+            break;
+        case 'context_status':
+            onContextStatus(msg.text, msg.selectionText);
+            break;
+        default:
+            console.warn('[ClawCode chat.js] unknown message:', msg);
+            break;
+    }
+});
+
+/**
+ * Phase 6:更新 context 状态条 -- 显示当前编辑器文件 + 行范围 + 选区预览。
+ *
+ * 显示规则:
+ *   - text 为 '(无活动文件)' 时 -> 隐藏 contextStatus(让出空间)
+ *   - 否则 -> 显示 "Context: <text>" + 可选选区预览(最多 1 行,过长截断)
+ */
+function onContextStatus(text, selectionText) {
+    if (!contextStatusEl) return;
+    if (!text || text === '(无活动文件)') {
+        contextStatusEl.hidden = true;
+        contextStatusEl.classList.add('context-status-empty');
+        return;
+    }
+    contextStatusEl.hidden = false;
+    contextStatusEl.classList.remove('context-status-empty');
+    // 清空再重建(避免 textContent 累积)
+    contextStatusEl.innerHTML = '';
+    const prefix = document.createElement('span');
+    prefix.className = 'context-status-prefix';
+    prefix.textContent = 'Context: ';
+    const body = document.createElement('span');
+    body.className = 'context-status-body';
+    body.textContent = text;
+    contextStatusEl.appendChild(prefix);
+    contextStatusEl.appendChild(body);
+    // 选区预览(若 host 推了 selectionText)
+    if (selectionText && selectionText.length > 0) {
+        const preview = document.createElement('div');
+        preview.className = 'context-status-preview';
+        // 截断到 80 字符 + 替换换行符
+        const truncated = selectionText.length > 80
+            ? selectionText.slice(0, 80) + '…'
+            : selectionText;
+        preview.textContent = truncated.replace(/\n/g, ' ⏎ ');
+        contextStatusEl.appendChild(preview);
+    }
+}
+
+function updateStatus(state) {
+    statusEl.textContent = stateLabel(state);
+    statusEl.className = `status-${state}`;
+    // 输入可用性:只有 ready 状态才允许发送
+    const canSend = state === 'ready' && !isStreaming;
+    inputEl.disabled = !canSend;
+    sendBtn.disabled = !canSend;
+    cancelBtn.disabled = !isStreaming;
+}
+
+function stateLabel(state) {
+    const map = {
+        idle: '未启动',
+        starting: '启动中...',
+        ready: '已就绪',
+        restarting: '重启中...',
+        shutting_down: '关闭中...',
+        crashed: 'CLI 异常,请重启',
+        disposed: '已关闭',
+    };
+    return map[state] ?? state;
+}
+
+function onHelloAck(snapshot) {
+    const meta = snapshot?.agentConfigSnapshot;
+    if (meta) {
+        appendInfoMessage(`已连接: model=${meta.model} endpoint=${meta.endpoint || '(default)'} hasApiKey=${meta.hasApiKey}`);
+    }
+}
+
+function onChunk(chunk) {
+    if (!chunk || typeof chunk !== 'object') return;
+    switch (chunk.kind) {
+        case 'text':
+            ensureAgentMsg();
+            appendText(currentAgentMsgEl, chunk.content || '');
+            break;
+        case 'reasoning':
+            // Phase 4 简化:reasoning 当作 italic 文本追加
+            ensureAgentMsg();
+            appendText(currentAgentMsgEl, `_[思考] ${chunk.content || ''}_\n`);
+            break;
+        case 'usage':
+            // 在状态条显示 token 用量
+            statusEl.textContent = `tokens: in=${chunk.inputTokens ?? '?'} out=${chunk.outputTokens ?? '?'} total=${chunk.totalTokens ?? '?'}`;
+            break;
+        case 'tool_call':
+            // Phase 5:不再用纯文本展示,改由 tool_call_card 消息渲染卡片
+            // 这里仍追加一条简短文本(防止消息流断裂,若 tool_call_card 消息丢失有兜底)
+            ensureAgentMsg();
+            appendText(currentAgentMsgEl, `\n[Tool Call] ${chunk.toolName || '?'}\n`);
+            break;
+        case 'tool_result':
+            ensureAgentMsg();
+            const success = chunk.isSuccess ? 'OK' : 'FAIL';
+            appendText(currentAgentMsgEl, `[Tool Result ${success}] ${chunk.toolName || '?'}: ${(chunk.resultText || '').slice(0, 500)}\n`);
+            break;
+        case 'turn_complete':
+            finishStreaming();
+            break;
+        case 'auto_retry':
+            appendInfoMessage(`[Auto-Retry] ${chunk.reason || ''}`);
+            break;
+        case 'input_request':
+            // Phase 5:不再渲染提示,审批 UI 由 approval_card 消息驱动
+            // (避免双重展示 -- host 端会发 approval_card)
+            break;
+        default:
+            console.warn('[ClawCode chat.js] unknown chunk kind:', chunk.kind);
+            break;
+    }
+    scrollToBottom();
+}
+
+function onResult(result) {
+    if (!result.ok) {
+        const err = result.error || {};
+        appendErrorMessage(`请求失败 [${err.code || 'unknown'}]: ${err.message || ''}${err.fatal ? ' (致命)' : ''}`);
+    }
+    // result 到达意味着本轮结束,关 streaming
+    setStreaming(false);
+}
+
+function onError(error) {
+    appendErrorMessage(`[${error.code || 'error'}] ${error.message || ''}${error.fatal ? ' (致命,请重启 CLI)' : ''}`);
+    if (error.fatal) {
+        setStreaming(false);
+    }
+}
+
+// ============================================================
+// Phase 5:审批卡片 + 工具调用卡片渲染
+// ============================================================
+
+/**
+ * 渲染审批卡片 -- 独立于 chunk 流,作为独立 UI 块插入 messages 区。
+ *
+ * 卡片结构:
+ *   <div class="approval-card" data-request-id="...">
+ *     <div class="card-header">审批请求: <span class="tool-name">EditFileTool</span></div>
+ *     <div class="card-summary">primary 文本</div>
+ *     <div class="card-secondary">secondary 文本(若有)</div>
+ *     <div class="card-prompt">promptText(若有)</div>
+ *     <div class="approval-actions">
+ *       <button data-decision="approve">Approve</button>
+ *       <button data-decision="always">Always</button>
+ *       <button data-decision="deny">Deny</button>
+ *       <button class="diff-btn">View Diff</button> (仅 supportsDiff=true)
+ *     </div>
+ *     <div class="card-status"></div>
+ *   </div>
+ */
+function onApprovalCard(card) {
+    if (!card || !card.requestId) return;
+    // 若已存在同 requestId 的卡片(理论上不会,但兜底),先移除
+    const existing = approvalCards.get(card.requestId);
+    if (existing) {
+        existing.cardEl.remove();
+    }
+    const cardEl = document.createElement('div');
+    cardEl.className = 'approval-card';
+    cardEl.dataset.requestId = card.requestId;
+
+    // header
+    const header = document.createElement('div');
+    header.className = 'card-header';
+    header.textContent = '审批请求: ';
+    const toolNameSpan = document.createElement('span');
+    toolNameSpan.className = 'tool-name';
+    toolNameSpan.textContent = card.toolName || '(unknown)';
+    header.appendChild(toolNameSpan);
+    cardEl.appendChild(header);
+
+    // summary primary
+    const summary = card.summary || {};
+    if (summary.primary) {
+        const prim = document.createElement('div');
+        prim.className = 'card-summary';
+        prim.textContent = summary.primary;
+        cardEl.appendChild(prim);
+    }
+    // summary secondary
+    if (summary.secondary) {
+        const sec = document.createElement('div');
+        sec.className = 'card-secondary';
+        sec.textContent = summary.secondary;
+        cardEl.appendChild(sec);
+    }
+    // promptText
+    if (card.promptText) {
+        const prompt = document.createElement('div');
+        prompt.className = 'card-prompt';
+        prompt.textContent = card.promptText;
+        cardEl.appendChild(prompt);
+    }
+
+    // actions
+    const actions = document.createElement('div');
+    actions.className = 'approval-actions';
+    // Approve / Always / Deny 三个按钮(按验收标准)
+    const approveBtn = makeActionButton('Approve', 'approve', card.requestId);
+    const alwaysBtn = makeActionButton('Always', 'always', card.requestId);
+    const denyBtn = makeActionButton('Deny', 'deny', card.requestId);
+    actions.appendChild(approveBtn);
+    actions.appendChild(alwaysBtn);
+    actions.appendChild(denyBtn);
+    // View Diff 按钮(仅 supportsDiff=true)
+    if (card.supportsDiff) {
+        const diffBtn = document.createElement('button');
+        diffBtn.className = 'diff-btn';
+        diffBtn.textContent = 'View Diff';
+        diffBtn.addEventListener('click', () => {
+            postViewDiff(card.toolName, card.summary?.argsJson || '');
+        });
+        actions.appendChild(diffBtn);
+    }
+    cardEl.appendChild(actions);
+
+    // status(初始空,点按钮后填充)
+    const status = document.createElement('div');
+    status.className = 'card-status';
+    cardEl.appendChild(status);
+
+    // 插入到 messages 区(独立块,不附到 agent 消息气泡 -- 避免被 text 流覆盖)
+    messagesEl.appendChild(cardEl);
+    approvalCards.set(card.requestId, { cardEl, status: 'pending' });
+    scrollToBottom();
+}
+
+/** 创建审批按钮 -- 绑定 click 事件 */
+function makeActionButton(label, decision, requestId) {
+    const btn = document.createElement('button');
+    btn.textContent = label;
+    btn.dataset.decision = decision;
+    btn.className = `action-btn action-${decision}`;
+    btn.addEventListener('click', () => {
+        postApprove(requestId, decision);
+    });
+    return btn;
+}
+
+/**
+ * 渲染工具调用卡片(非审批场景,只是展示)。
+ * 比 approval_card 简单:无按钮,只展示工具名 + 参数 + 可选 View Diff 按钮。
+ */
+function onToolCallCard(card) {
+    if (!card || !card.toolName) return;
+    const cardEl = document.createElement('div');
+    cardEl.className = 'tool-call-card';
+
+    const header = document.createElement('div');
+    header.className = 'card-header';
+    header.textContent = '工具调用: ';
+    const toolNameSpan = document.createElement('span');
+    toolNameSpan.className = 'tool-name';
+    toolNameSpan.textContent = card.toolName;
+    header.appendChild(toolNameSpan);
+    cardEl.appendChild(header);
+
+    const summary = card.summary || {};
+    if (summary.primary) {
+        const prim = document.createElement('div');
+        prim.className = 'card-summary';
+        prim.textContent = summary.primary;
+        cardEl.appendChild(prim);
+    }
+    if (summary.secondary) {
+        const sec = document.createElement('div');
+        sec.className = 'card-secondary';
+        sec.textContent = summary.secondary;
+        cardEl.appendChild(sec);
+    }
+    if (card.supportsDiff) {
+        const actions = document.createElement('div');
+        actions.className = 'approval-actions';
+        const diffBtn = document.createElement('button');
+        diffBtn.className = 'diff-btn';
+        diffBtn.textContent = 'View Diff';
+        diffBtn.addEventListener('click', () => {
+            postViewDiff(card.toolName, card.summary?.argsJson || '');
+        });
+        actions.appendChild(diffBtn);
+        cardEl.appendChild(actions);
+    }
+
+    messagesEl.appendChild(cardEl);
+    scrollToBottom();
+}
+
+/**
+ * 更新审批卡片 UI -- 点按钮后乐观更新 + host 回执后兜底。
+ *
+ * outcome: 'approved' | 'denied' | 'error'
+ * label: 显示在 card-status 里的文本
+ */
+function updateApprovalCardUi(requestId, outcome, label) {
+    const entry = approvalCards.get(requestId);
+    if (!entry) return;
+    entry.status = outcome;
+    // 禁用所有 action 按钮(防重复点击)
+    const buttons = entry.cardEl.querySelectorAll('.action-btn');
+    buttons.forEach((btn) => {
+        btn.disabled = true;
+    });
+    // 更新状态文本
+    const status = entry.cardEl.querySelector('.card-status');
+    if (status) {
+        status.textContent = label;
+        status.className = `card-status status-${outcome}`;
+    }
+    // 整张卡片加 resolved class(让 CSS 改变边框等)
+    entry.cardEl.classList.add('resolved');
+    entry.cardEl.classList.add(`resolved-${outcome}`);
+}
+
+/**
+ * host 推 approval_resolved -- 通常只在 outcome=error 时到达(恢复卡片为 pending)。
+ * outcome=approved/denied 时 host 不推(让本地乐观更新生效)。
+ */
+function onApprovalResolved(requestId, outcome, message) {
+    const entry = approvalCards.get(requestId);
+    if (!entry) return;
+    if (outcome === 'error') {
+        // 恢复 pending 态 -- 允许用户重试
+        entry.status = 'pending';
+        const buttons = entry.cardEl.querySelectorAll('.action-btn');
+        buttons.forEach((btn) => {
+            btn.disabled = false;
+        });
+        const status = entry.cardEl.querySelector('.card-status');
+        if (status) {
+            status.textContent = `错误: ${message || '审批失败,请重试'}`;
+            status.className = 'card-status status-error';
+        }
+        entry.cardEl.classList.remove('resolved', 'resolved-approved', 'resolved-denied');
+    } else {
+        // host 主动通知 approved/denied(理论上不会,但兜底)
+        const label = outcome === 'approved' ? '已批准' : '已拒绝';
+        updateApprovalCardUi(requestId, outcome, label);
+    }
+}
+
+// ============================================================
+// DOM 辅助
+// ============================================================
+
+function ensureAgentMsg() {
+    if (currentAgentMsgEl) return;
+    const div = document.createElement('div');
+    div.className = 'msg msg-agent msg-agent-streaming';
+    messagesEl.appendChild(div);
+    currentAgentMsgEl = div;
+}
+
+function appendText(el, text) {
+    if (!el || !text) return;
+    // 用 textContent 而非 innerHTML,防 XSS(对齐 CSP 策略)
+    el.textContent += text;
+}
+
+function appendUserMessage(text) {
+    const div = document.createElement('div');
+    div.className = 'msg msg-user';
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    currentAgentMsgEl = null; // 重置 agent 消息槽
+    scrollToBottom();
+}
+
+function appendInfoMessage(text) {
+    const div = document.createElement('div');
+    div.className = 'msg msg-info';
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    scrollToBottom();
+}
+
+function appendErrorMessage(text) {
+    const div = document.createElement('div');
+    div.className = 'msg msg-error';
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    scrollToBottom();
+}
+
+function finishStreaming() {
+    if (currentAgentMsgEl) {
+        currentAgentMsgEl.classList.remove('msg-agent-streaming');
+    }
+    currentAgentMsgEl = null;
+    setStreaming(false);
+}
+
+function setStreaming(streaming) {
+    isStreaming = streaming;
+    if (streaming) {
+        cancelBtn.disabled = false;
+        sendBtn.disabled = true;
+        inputEl.disabled = true;
+    } else {
+        cancelBtn.disabled = true;
+        // 只有 ready 状态才允许再次发送
+        if (statusEl.classList.contains('status-ready')) {
+            sendBtn.disabled = false;
+            inputEl.disabled = false;
+            inputEl.focus();
+        }
+    }
+}
+
+function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+// ============================================================
+// 事件绑定
+// ============================================================
+
+composerEl.addEventListener('submit', (e) => {
+    e.preventDefault();
+    postSend(inputEl.value);
+});
+
+inputEl.addEventListener('keydown', (e) => {
+    // Enter 发送,Shift+Enter 换行
+    if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        postSend(inputEl.value);
+    }
+});
+
+cancelBtn.addEventListener('click', () => {
+    postCancel();
+});
+
+resetBtn.addEventListener('click', () => {
+    if (confirm('清空当前会话历史?')) {
+        postReset();
+    }
+});
+
+// Phase 6:@file 引用提示 -- 监听输入框内容,检测到 @file: 时显示提示
+inputEl.addEventListener('input', () => {
+    updateFileRefHint(inputEl.value);
+});
+
+/**
+ * Phase 6:扫描输入框里的 @file: 引用,在输入区上方显示提示。
+ *
+ * 提示样式:简短文本"已引用 N 个文件:file1, file2, ..."
+ * 反模式:不读文件内容(只解析路径);不去重(host 端 parseFileReferences 负责去重)
+ */
+function updateFileRefHint(text) {
+    let hintEl = document.getElementById('fileRefHint');
+    const refs = parseFileRefSuggestions(text);
+    if (refs.length === 0) {
+        if (hintEl) hintEl.hidden = true;
+        return;
+    }
+    if (!hintEl) {
+        hintEl = document.createElement('div');
+        hintEl.id = 'fileRefHint';
+        hintEl.className = 'file-ref-hint';
+        // 插到 composer 顶部(textarea 之前)
+        composerEl.insertBefore(hintEl, composerEl.firstChild);
+    }
+    hintEl.hidden = false;
+    hintEl.innerHTML = '';
+    const label = document.createElement('span');
+    label.className = 'file-ref-hint-label';
+    label.textContent = `已引用 ${refs.length} 个文件:`;
+    hintEl.appendChild(label);
+    refs.forEach((ref) => {
+        const chip = document.createElement('span');
+        chip.className = 'file-ref-chip';
+        chip.textContent = ref;
+        hintEl.appendChild(chip);
+    });
+}
+
+/** 简单扫描 @file: 引用,返回路径数组(不做绝对路径解析,host 端会再处理一次)。 */
+function parseFileRefSuggestions(text) {
+    if (!text) return [];
+    const regex = /@file:(?:"([^"]+)"|'([^']+)'|(\S+))/g;
+    const refs = [];
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        const raw = match[1] ?? match[2] ?? match[3];
+        if (raw) {
+            // 只取 basename 显示,避免提示过长
+            const sep = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+            refs.push(sep >= 0 ? raw.slice(sep + 1) : raw);
+        }
+    }
+    return refs;
+}
+
+// 加载完成通知 extension host
+vscode.postMessage({ kind: 'ready' });
+
+// 初始状态
+updateStatus('idle');
+inputEl.focus();

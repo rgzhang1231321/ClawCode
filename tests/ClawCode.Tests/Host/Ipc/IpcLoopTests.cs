@@ -420,5 +420,66 @@ namespace ClawCode.Tests.Host.Ipc
             Assert.False(result!.Ok);
             Assert.Equal(IpcErrorCodes.InvalidState, result.Error?.Code);
         }
+
+        // ============================================================
+        // Phase 6:SendRequest 带 context
+        // ============================================================
+
+        [Fact]
+        public async Task Send_带完整Context_返回ok_不报protocol_mismatch()
+        {
+            // Phase 6:验证 CLI 接受带 context(activeFile/languageId/selection/diagnostics/referencedFiles)
+            // 的 SendRequest,正常走流式输出路径,不报协议错误
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "ok"),
+                },
+            };
+            await using var sb = new Sandbox(chat);
+            sb.QueueInput(new HelloRequest("req-hello", 1, "0.1.0"));
+            sb.QueueInput(new SendRequest(
+                Id: "req-send-ctx",
+                Message: "看一下这段代码",
+                Context: new SendContext(
+                    ActiveFile: "d:\\code\\ClawCode\\src\\foo.ts",
+                    LanguageId: "typescript",
+                    Selection: new SelectionContext(Text: "const x = 1;", StartLine: 10, EndLine: 10),
+                    Diagnostics: new[]
+                    {
+                        new DiagnosticItem(Severity: "error", Message: "Cannot find name 'x'", Source: "typescript", Code: "TS2304"),
+                    },
+                    ReferencedFiles: new[] { "d:\\code\\ClawCode\\src\\foo.ts" })));
+            sb.QueueInput(new ShutdownRequest("req-shutdown"));
+            sb.Start();
+            // 等 hello_ack + 1 text chunk + send result + shutdown result(共 4 事件)
+            var events = await sb.WaitForEventsAsync(4, TimeSpan.FromSeconds(8));
+            // 验证:不应出现 protocol_mismatch error
+            var protoErr = events.OfType<ErrorEvent>().FirstOrDefault();
+            Assert.Null(protoErr);
+            // 验证:send result ok=true
+            var sendResult = events.OfType<ResultEvent>().FirstOrDefault(r => r.Id == "req-send-ctx");
+            Assert.NotNull(sendResult);
+            Assert.True(sendResult!.Ok);
+        }
+
+        [Fact]
+        public async Task Send_带空Context_返回ok()
+        {
+            // Phase 6:context 字段存在但所有子字段为 null -- CLI 不应崩溃
+            await using var sb = new Sandbox(new FakeChatClient());
+            sb.QueueInput(new HelloRequest("req-hello", 1, "0.1.0"));
+            sb.QueueInput(new SendRequest(
+                Id: "req-send-empty-ctx",
+                Message: "hi",
+                Context: new SendContext()));
+            sb.QueueInput(new ShutdownRequest("req-shutdown"));
+            sb.Start();
+            var events = await sb.WaitForEventsAsync(3, TimeSpan.FromSeconds(5));
+            var sendResult = events.OfType<ResultEvent>().FirstOrDefault(r => r.Id == "req-send-empty-ctx");
+            Assert.NotNull(sendResult);
+            Assert.True(sendResult!.Ok);
+        }
     }
 }

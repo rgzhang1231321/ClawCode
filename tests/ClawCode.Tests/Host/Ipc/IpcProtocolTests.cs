@@ -37,7 +37,10 @@ namespace ClawCode.Tests.Host.Ipc
             IpcRequest req = new SendRequest(
                 Id: "req-send-1",
                 Message: "帮我加一个 IPC 协议文档",
-                Context: new SendContext("d:\\code\\ClawCode\\docs\\ipc-protocol.md", "markdown", ""));
+                Context: new SendContext(
+                    ActiveFile: "d:\\code\\ClawCode\\docs\\ipc-protocol.md",
+                    LanguageId: "markdown",
+                    Selection: new SelectionContext(Text: "", StartLine: 1, EndLine: 1)));
             var json = JsonSerializer.Serialize(req, GetOptions());
             var parsed = JsonSerializer.Deserialize<IpcRequest>(json, GetOptions());
             var asSend = Assert.IsType<SendRequest>(parsed);
@@ -45,6 +48,53 @@ namespace ClawCode.Tests.Host.Ipc
             Assert.Equal("帮我加一个 IPC 协议文档", asSend.Message);
             Assert.NotNull(asSend.Context);
             Assert.Equal("markdown", asSend.Context!.LanguageId);
+            Assert.NotNull(asSend.Context.Selection);
+            Assert.Equal(1, asSend.Context.Selection!.StartLine);
+        }
+
+        [Fact]
+        public void SendRequest_带完整Context_序列化_反序列化_保持字段()
+        {
+            // Phase 6:验证完整 context(selection 对象 + diagnostics + referencedFiles)能往返
+            IpcRequest req = new SendRequest(
+                Id: "req-send-ctx",
+                Message: "看一下这个文件 @file:src/foo.ts",
+                Context: new SendContext(
+                    ActiveFile: "d:\\code\\ClawCode\\src\\bar.ts",
+                    LanguageId: "typescript",
+                    Selection: new SelectionContext(Text: "const x = 1;", StartLine: 10, EndLine: 10),
+                    Diagnostics: new[]
+                    {
+                        new DiagnosticItem(Severity: "error", Message: "Cannot find name 'x'", Source: "typescript", StartLine: 10, StartColumn: 6, Code: "TS2304"),
+                        new DiagnosticItem(Severity: "warning", Message: "x is declared but never read", Source: "typescript"),
+                    },
+                    ReferencedFiles: new[] { "d:\\code\\ClawCode\\src\\foo.ts" }));
+            var json = JsonSerializer.Serialize(req, GetOptions());
+            var parsed = JsonSerializer.Deserialize<IpcRequest>(json, GetOptions());
+            var asSend = Assert.IsType<SendRequest>(parsed);
+            Assert.NotNull(asSend.Context);
+            Assert.Equal("typescript", asSend.Context!.LanguageId);
+            Assert.Equal("const x = 1;", asSend.Context.Selection!.Text);
+            Assert.Equal(10, asSend.Context.Selection.StartLine);
+            Assert.Equal(10, asSend.Context.Selection.EndLine);
+            Assert.Equal(2, asSend.Context.Diagnostics!.Length);
+            Assert.Equal("error", asSend.Context.Diagnostics[0].Severity);
+            Assert.Equal("TS2304", asSend.Context.Diagnostics[0].Code);
+            Assert.Single(asSend.Context.ReferencedFiles!);
+            Assert.EndsWith("foo.ts", asSend.Context.ReferencedFiles![0]);
+        }
+
+        [Fact]
+        public void SendRequest_无Context_反序列化_不报错()
+        {
+            // Phase 6:旧插件可能不带 context -- 反序列化应得 Context=null,不抛 protocol_mismatch
+            // 用 round-trip 模式(serialize 一个无 Context 的 SendRequest,再 deserialize),
+            // 这样能保证 wire 格式与生产 IpcProtocolWriter 一致,避免手写字面量漏字段
+            IpcRequest req = new SendRequest(Id: "r", Message: "hi");
+            var json = JsonSerializer.Serialize(req, GetOptions());
+            var parsed = JsonSerializer.Deserialize<IpcRequest>(json, GetOptions());
+            var asSend = Assert.IsType<SendRequest>(parsed);
+            Assert.Null(asSend.Context);
         }
 
         [Theory]

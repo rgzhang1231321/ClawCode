@@ -1,0 +1,615 @@
+/**
+ * Phase 4 + 5:WebviewViewProvider 实现。
+ *
+ * 职责:
+ *   1. resolveWebviewView 时生成新的 CSP nonce(每次重新解析都生成,防复用)
+ *   2. 加载 media/chat.html + chat.css + chat.js,注入 nonce
+ *   3. 设置 CSP(对齐 §实现约束 -- 不允许 unsafe-inline / unsafe-eval)
+ *   4. 监听 webview postMessage -> 转发 send 请求给 ClawCodeProcess
+ *   5. 接收 ClawCodeProcess 的 chunk / state 事件 -> postMessage 给 webview
+ *   6. (Phase 5)处理 input_request chunk -> 构造 ApprovalCardData 推给 webview
+ *   7. (Phase 5)处理 webview approve 消息 -> 发 ApproveRequest -> 收到 result 后清理 UI
+ *   8. (Phase 5)处理 webview view_diff 消息 -> 读原文件 + 构造 diff 内容 -> 调 vscode.diff
+ *
+ * 反模式(避免):
+ *   - 不要在 webview 里启用 enableScripts: true 之外的能力(enableForms 等)
+ *   - 不要让 webview 直接访问 file://(用 vscode-file: 协议或 webview.asWebviewUri)
+ *   - 不要用同一个 nonce 复用(每次 resolveWebviewView 都重新生成)
+ *   - 不要在 ApproveRequest 里带 Source 字段(D2 决策,CLI 持有)
+ *
+ * 不在本类职责:
+ *   - 握手 / 重启(交给 extension.ts)
+ */
+
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as vscode from 'vscode';
+import { ClawCodeProcess, ProcessState } from './clawcodeProcess';
+import {
+    ApproveRequest,
+    ChunkEvent,
+    HelloAckEvent,
+    IpcEvent,
+    ResultEvent,
+    ErrorEvent,
+    SendRequest,
+} from './protocol';
+import {
+    ApprovalCardData,
+    ApproveRequestPayload,
+    ToolCallCardData,
+    buildApprovePayload,
+    extractApprovalCardData,
+    extractToolCallCardData,
+    UiDecision,
+} from './approvalTypes';
+import {
+    decodeDiffUriContent,
+    prepareDiffPreview,
+} from './diffPreview';
+import { extractEditorContext, formatContextStatus, validateSelectionForSend } from './editorContext';
+
+/** webview <-> extension host 的消息协议(纯 JSON,通过 postMessage 传递)。 */
+export type WebviewInbound =
+    | { kind: 'send'; message: string }                              // 用户点了发送按钮
+    | { kind: 'reset' }                                              // 用户点了 reset
+    | { kind: 'cancel' }                                             // 用户点了取消
+    | { kind: 'ready' }                                              // webview 已加载完成
+    | { kind: 'approve'; requestId: string; decision: UiDecision; reason?: string }  // Phase 5:用户点了审批按钮
+    | { kind: 'view_diff'; toolName: string; argsJson: string };                      // Phase 5:用户点了 "View Diff"
+
+export type WebviewOutbound =
+    | { kind: 'state'; state: ProcessState }                         // 进程状态变化
+    | { kind: 'hello_ack'; snapshot: HelloAckEvent }                 // 握手成功,带 agent 配置
+    | { kind: 'chunk'; chunk: ChunkEvent }                           // 流式文本 / 工具调用(透传)
+    | { kind: 'result'; result: ResultEvent }                        // 请求回执
+    | { kind: 'error'; error: ErrorEvent }                           // 协议级错误
+    | { kind: 'stderr'; line: string }                               // CLI 诊断日志(可选显示)
+    | { kind: 'approval_card'; card: ApprovalCardData }              // Phase 5:展示审批卡片
+    | { kind: 'tool_call_card'; card: ToolCallCardData }             // Phase 5:展示工具调用卡片(独立于 chunk 透传)
+    | { kind: 'approval_resolved'; requestId: string; outcome: 'approved' | 'denied' | 'error'; message?: string }  // Phase 5:审批结果通知
+    | { kind: 'context_status'; text: string; selectionText?: string };  // Phase 6:编辑器上下文状态条(轻量提示)
+
+/**
+ * WebviewViewProvider 实现 -- 注册到 vscode 的 viewsContainers.activitybar。
+ *
+ * 关键技术点(对齐 VSCode webview 文档):
+ *   - retainContextWhenHidden: false(默认) -- 隐藏时 dispose,避免内存泄漏
+ *   - enableScripts: true -- 必须,否则 chat.js 不能 acquireVsCodeApi
+ *   - enableForms: false -- Phase 4 不需要表单提交
+ *   - localResourceRoots: 限制为 media 目录,禁止 webview 访问任意 file://
+ */
+export class ChatViewProvider implements vscode.WebviewViewProvider {
+    public static readonly viewType = 'clawcode.chatView';
+    /** 自定义 scheme,用于 diff 视图的 in-memory 文档 provider。 */
+    public static readonly diffScheme = 'clawcode-diff';
+    private view: vscode.WebviewView | null = null;
+    private process: ClawCodeProcess | null = null;
+    /** 已注册的 TextDocumentContentProvider disposable(diff 视图用)。 */
+    private diffProviderDisposable: vscode.Disposable | null = null;
+    /** 当前挂起的审批卡片(requestId -> 卡片数据),用于防重复点击 + UI 状态管理。 */
+    private pendingApprovals = new Map<string, ApprovalCardData>();
+
+    /** extension.ts 注入 extensionUri(用于找 media 目录)。 */
+    constructor(private readonly extensionUri: vscode.Uri) { }
+
+    /** 把进程和 view 绑定起来(在 extension.ts activate 时调用)。 */
+    bindProcess(proc: ClawCodeProcess): void {
+        if (this.process === proc) return;
+        // 解绑旧的
+        if (this.process) {
+            this.process.removeAllListeners('stateChanged');
+            this.process.removeAllListeners('helloAck');
+            this.process.removeAllListeners('chunk');
+            this.process.removeAllListeners('result');
+            this.process.removeAllListeners('error');
+            this.process.removeAllListeners('stderr');
+        }
+        this.process = proc;
+        // 订阅事件 -> 转发给 webview
+        proc.on('stateChanged', (state) => this.postMessage({ kind: 'state', state }));
+        proc.on('helloAck', (evt) => this.postMessage({ kind: 'hello_ack', snapshot: evt }));
+        // Phase 5:chunk 走专门处理器 -- 对 input_request / tool_call 构造卡片数据
+        proc.on('chunk', (chunk) => this.handleChunk(chunk));
+        proc.on('result', (result) => this.handleResult(result));
+        proc.on('error', (error) => this.postMessage({ kind: 'error', error }));
+        proc.on('stderr', (line) => this.postMessage({ kind: 'stderr', line }));
+    }
+
+    /**
+     * Phase 5:处理 chunk 事件 -- 对特殊 kind 构造卡片数据。
+     *
+     * - input_request:提取 ApprovalCardData 推给 webview,记入 pendingApprovals
+     * - tool_call:提取 ToolCallCardData 推给 webview(额外卡片,不影响 chunk 透传)
+     * - 其他 kind:透传给 webview(让 chat.js 自行渲染文本等)
+     *
+     * 同时把 chunk 透传 -- 让 chat.js 在文本流里也能看到 tool_call(以防 UI 状态丢失)。
+     */
+    private handleChunk(chunk: ChunkEvent): void {
+        // 1) 先透传 chunk -- 让 chat.js 的旧渲染逻辑仍能工作(text / reasoning 等)
+        this.postMessage({ kind: 'chunk', chunk });
+        // 2) 对 input_request 提取审批卡片数据
+        if (chunk.kind === 'input_request') {
+            const card = extractApprovalCardData(chunk);
+            if (card) {
+                this.pendingApprovals.set(card.requestId, card);
+                this.postMessage({ kind: 'approval_card', card });
+            }
+            return;
+        }
+        // 3) 对 tool_call 提取工具调用卡片数据(非审批场景)
+        if (chunk.kind === 'tool_call') {
+            const card = extractToolCallCardData(chunk);
+            if (card) {
+                this.postMessage({ kind: 'tool_call_card', card });
+            }
+        }
+    }
+
+    /**
+     * Phase 5:处理 result 事件 -- 若是 approve 请求的回执,通知 webview 更新卡片状态。
+     *
+     * approve 请求的 id 不等于 input_request 的 requestId(协议上 approve.id 是请求 ID,
+     * approve.requestId 才是 InputRequest 的 ID)。这里需要用 approve 请求 id ->
+     * InputRequest requestId 的映射反查。
+     *
+     * 简化方案:在 sendApprove 时记录 approveReqId -> requestId 映射,收到 result 时查回。
+     */
+    private approveReqIdToInputReqId = new Map<string, string>();
+
+    private handleResult(result: ResultEvent): void {
+        // 1) 透传 result 给 webview(让 chat.js 知道本轮请求结束)
+        this.postMessage({ kind: 'result', result });
+        // 2) 若是 approve 请求的回执 -- 通知 webview 更新卡片状态
+        const inputReqId = this.approveReqIdToInputReqId.get(result.id);
+        if (inputReqId) {
+            this.approveReqIdToInputReqId.delete(result.id);
+            this.pendingApprovals.delete(inputReqId);
+            if (result.ok) {
+                // 审批请求成功 -- webview 已经在发 approve 消息时本地更新过 UI,这里只兜底
+                // 不重复推 approval_resolved(避免覆盖本地 UI 状态)
+            } else {
+                // 审批请求失败 -- 通知 webview 把卡片状态改回 pending,允许用户重试
+                const errCode = result.error?.code ?? 'unknown';
+                const errMsg = result.error?.message ?? '审批请求失败';
+                this.postMessage({
+                    kind: 'approval_resolved',
+                    requestId: inputReqId,
+                    outcome: 'error',
+                    message: `[${errCode}] ${errMsg}`,
+                });
+            }
+        }
+    }
+
+    /** resolveWebviewView:VSCode 调用,首次展示 webview 时触发。 */
+    resolveWebviewView(
+        webviewView: vscode.WebviewView,
+        _context: vscode.WebviewViewResolveContext,
+        _token: vscode.CancellationToken,
+    ): void | Thenable<void> {
+        this.view = webviewView;
+        const nonce = generateNonce();
+        const mediaDir = vscode.Uri.joinPath(this.extensionUri, 'media');
+        webviewView.webview.options = {
+            enableScripts: true,
+            enableForms: false,
+            // 限制 webview 可访问的本地资源:media 目录
+            localResourceRoots: [mediaDir],
+        };
+        webviewView.webview.html = this.buildHtml(nonce, webviewView.webview, mediaDir);
+        // Phase 5:注册 diff 文档 provider(若未注册)
+        this.registerDiffProvider();
+        // 接收 webview -> extension host 的消息
+        const msgDisposable = webviewView.webview.onDidReceiveMessage(
+            (msg: WebviewInbound) => this.handleWebviewMessage(msg),
+        );
+        webviewView.onDidDispose(() => {
+            msgDisposable.dispose();
+            this.view = null;
+        });
+        // 如果进程已就绪,推一次当前状态
+        if (this.process) {
+            this.postMessage({ kind: 'state', state: this.process.currentState });
+        }
+        // Phase 6:推一次当前编辑器上下文状态
+        this.updateContextStatus();
+    }
+
+    /**
+     * Phase 5:注册 clawcode-diff scheme 的 TextDocumentContentProvider。
+     *
+     * 这个 provider 把 DiffPreviewContent 的左右内容映射到 in-memory 文档,
+     * 让 vscode.diff 命令能直接展示而不需要写文件。
+     *
+     * 幂等:重复调用不会重复注册(检查 diffProviderDisposable)。
+     */
+    private registerDiffProvider(): void {
+        if (this.diffProviderDisposable) return;
+        const provider: vscode.TextDocumentContentProvider = {
+            provideTextDocumentContent: (uri: vscode.Uri): string => {
+                // uri.query 形如 "c=<base64>"
+                return decodeDiffUriContent(uri.query);
+            },
+        };
+        this.diffProviderDisposable = vscode.workspace.registerTextDocumentContentProvider(
+            ChatViewProvider.diffScheme,
+            provider,
+        );
+    }
+
+    /** postMessage 给 webview(view 没准备好时静默丢弃,等 ready 后由 webview 主动查询)。 */
+    postMessage(msg: WebviewOutbound): void {
+        if (!this.view) return;
+        this.view.webview.postMessage(msg).then(
+            () => { /* ok */ },
+            (err) => {
+                // postMessage 失败通常是 webview 已 dispose,不阻塞主流程
+                console.warn('[ClawCode] postMessage failed:', err);
+            },
+        );
+    }
+
+    /** 处理 webview 发来的消息(转发给 process)。 */
+    private async handleWebviewMessage(msg: WebviewInbound): Promise<void> {
+        if (!this.process) {
+            console.warn('[ClawCode] webview message received but process not bound');
+            return;
+        }
+        switch (msg.kind) {
+            case 'send': {
+                await this.sendMessage(msg.message);
+                break;
+            }
+            case 'reset': {
+                const req = {
+                    id: `reset-${Date.now()}`,
+                    type: 'reset' as const,
+                };
+                try {
+                    const result = await this.process.send(req);
+                    this.postMessage({ kind: 'result', result });
+                } catch {
+                    // 静默失败:reset 失败不影响后续 send
+                }
+                break;
+            }
+            case 'cancel': {
+                const req = {
+                    id: `cancel-${Date.now()}`,
+                    type: 'cancel' as const,
+                };
+                try {
+                    const result = await this.process.send(req);
+                    this.postMessage({ kind: 'result', result });
+                } catch {
+                    // 静默失败
+                }
+                break;
+            }
+            case 'ready':
+                // webview 加载完成,推送当前状态
+                if (this.process) {
+                    this.postMessage({ kind: 'state', state: this.process.currentState });
+                }
+                // Phase 6:同步推一次 context 状态条(防止 webview 重渲染后丢失)
+                this.updateContextStatus();
+                break;
+            case 'approve': {
+                await this.handleApprove(msg.requestId, msg.decision, msg.reason);
+                break;
+            }
+            case 'view_diff': {
+                await this.handleViewDiff(msg.toolName, msg.argsJson);
+                break;
+            }
+            default:
+                console.warn('[ClawCode] unknown webview message:', msg);
+                break;
+        }
+    }
+
+    /**
+     * Phase 6:统一的 send 路径 -- 自动注入 active editor context。
+     *
+     * 注入策略(对齐验收标准 §3):
+     *   - 从 vscode.window.activeTextEditor 提取 activeFile / languageId / selection
+     *   - 收集当前文件 diagnostics(最多 10 条,errors 优先)
+     *   - 解析 message 里的 @file:path 引用,填 referencedFiles
+     *   - 无 active editor 时不注入 context(发空 context 走老路径)
+     *
+     * 反模式:不读整个文件内容,只塞 selection 文本(文件读取交给 CLI 工具)。
+     *
+     * 注:这里 webview 端的"展示用户消息"动作由 webview 自己做(发出 postMessage 时立刻 append),
+     * 所以命令路径(sendSelectionFromActiveEditor)也需要让 webview 同步显示 -- 通过 postMessage 'send' 不行,
+     * 因为是命令发起不是 webview 发起;改为直接构造 IPC 请求并发,UI 上由 webview 自己用 chunk 流跟踪。
+     * 简化:命令发起后,webview 收到 chunk 流自然会 ensureAgentMsg() 渲染,无需额外提示。
+     */
+    private async sendMessage(message: string): Promise<void> {
+        if (!this.process) {
+            console.warn('[ClawCode] sendMessage but process not bound');
+            return;
+        }
+        if (!message || !message.trim()) {
+            // 空消息静默丢弃(对齐 webview postSend 行为)
+            return;
+        }
+        // 注入 active editor context
+        const editor = vscode.window.activeTextEditor;
+        const context = extractEditorContext(editor, message);
+        const req: SendRequest = {
+            id: `send-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            type: 'send',
+            message,
+            ...(context ? { context } : {}),
+        };
+        try {
+            const result = await this.process.send(req);
+            this.postMessage({ kind: 'result', result });
+        } catch (err) {
+            // send 失败:转成 error 事件给 webview
+            const e = err as Error & { code?: string; fatal?: boolean };
+            this.postMessage({
+                kind: 'error',
+                error: {
+                    type: 'error',
+                    code: e.code ?? 'internal_error',
+                    message: e.message,
+                    fatal: e.fatal ?? false,
+                },
+            });
+        }
+    }
+
+    /**
+     * Phase 6:sendSelection 命令入口 -- 把当前编辑器选区作为消息发给 CLI。
+     *
+     * 行为(对齐验收标准 §2):
+     *   - 无 active editor -> 弹 warning,return
+     *   - active editor 无选区(isEmpty) -> 弹 warning,return
+     *   - 选区文本为空白 -> 弹 warning,return
+     *   - 选区有效 -> 调 sendMessage(text) 走统一路径(自动注入 context)
+     *
+     * 验证逻辑委托给纯逻辑函数 validateSelectionForSend,便于单测覆盖。
+     *
+     * 这里不通过 webview 中转 -- 命令直接在 host 走 IPC,降低延迟。
+     * webview 的用户消息展示:sendMessage 不主动 postMessage 'send' 给自己 -- 因为 webview 端
+     * postSend 也会 append user message,host 二次 post 会重复。所以命令路径下用户消息
+     * 不会在 webview 显示,只看到 agent 流式输出。后续如需补展示可加 'user_message' 消息类型。
+     */
+    async sendSelectionFromActiveEditor(): Promise<void> {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) {
+            vscode.window.showWarningMessage('ClawCode: 无活动编辑器,无法发送选区');
+            return;
+        }
+        const sel = editor.selection;
+        let text = '';
+        try {
+            text = editor.document.getText(sel);
+        } catch (err) {
+            vscode.window.showErrorMessage(`ClawCode: 读取选区失败 - ${(err as Error).message}`);
+            return;
+        }
+        // 委托给纯逻辑函数判断(便于单测覆盖)
+        const verdict = validateSelectionForSend(text, sel.isEmpty);
+        if (!verdict.ok) {
+            const reason = verdict.reason === 'no_selection'
+                ? 'ClawCode: 当前无选区,请先选中代码再发送'
+                : 'ClawCode: 选区为空白,无法发送';
+            vscode.window.showWarningMessage(reason);
+            return;
+        }
+        await this.sendMessage(text);
+    }
+
+    /**
+     * Phase 6:更新 webview 上的编辑器上下文状态条。
+     *
+     * 调用时机:
+     *   - activeTextEditor 变化(extension.ts 注册 onDidChangeActiveTextEditor)
+     *   - 选区变化(extension.ts 注册 onDidChangeTextEditorSelection)
+     *   - webview ready 时(首次推送)
+     *
+     * 轻量:只发格式化后的字符串,不发整个 context(避免 webview 内存膨胀)。
+     */
+    updateContextStatus(): void {
+        const editor = vscode.window.activeTextEditor;
+        const text = formatContextStatus(editor);
+        // 把选区文本也带上,让 webview 可以预览(@file 提示需要)
+        const selectionText = editor && !editor.selection.isEmpty
+            ? (editor.document.getText(editor.selection) || '').slice(0, 200)
+            : undefined;
+        this.postMessage(
+            selectionText
+                ? { kind: 'context_status', text, selectionText }
+                : { kind: 'context_status', text },
+        );
+    }
+
+    /**
+     * Phase 5:处理 approve 消息 -- 构造 ApproveRequest 发给 CLI。
+     *
+     * 关键点:
+     *   1. 防重复点击 -- 检查 pendingApprovals,已 resolved 的卡片忽略
+     *   2. 构造 ApproveRequest(id 自生成,requestId 取自 msg,decision/scope 由 payload 决定)
+     *   3. 发送 -> 等 result -> 通知 webview 更新卡片状态(成功 / 失败)
+     *
+     * 注意:UI 本地乐观更新由 webview 自己做(点击按钮立即禁用),host 收到 result 后只兜底。
+     */
+    private async handleApprove(requestId: string, ui: UiDecision, reason?: string): Promise<void> {
+        if (!this.process) return;
+        // 防重复点击:卡片已不在 pendingApprovals 中(已 resolved / 已取消)
+        if (!this.pendingApprovals.has(requestId)) {
+            console.warn(`[ClawCode] approve for unknown/expired requestId: ${requestId}`);
+            return;
+        }
+        // 构造 payload -- 反模式检查:不带 Source 字段(D2 决策)
+        const payload: ApproveRequestPayload = buildApprovePayload(requestId, ui, reason);
+        const approveReqId = `approve-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const approveReq: ApproveRequest = {
+            id: approveReqId,
+            type: 'approve',
+            requestId: payload.requestId,
+            decision: payload.decision,
+            scope: payload.scope,
+            ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+        };
+        // 记录映射 -- 收到 result 时能查回 inputRequestId
+        this.approveReqIdToInputReqId.set(approveReqId, requestId);
+        // 乐观更新:先从 pendingApprovals 移除,防止用户重复点击
+        this.pendingApprovals.delete(requestId);
+        try {
+            const result = await this.process.send(approveReq);
+            // 成功:handleResult 已经处理通知,这里不重复
+            // 但 handleResult 只在 result.ok=false 时推 approval_resolved error;
+            // result.ok=true 时不推(让 webview 本地乐观更新生效)
+            void result;
+        } catch (err) {
+            // send 异常(进程级 / 超时)-- 通知 webview 把卡片状态改回 pending
+            this.approveReqIdToInputReqId.delete(approveReqId);
+            const e = err as Error & { code?: string };
+            const errMsg = e.message || '审批请求发送失败';
+            this.postMessage({
+                kind: 'approval_resolved',
+                requestId,
+                outcome: 'error',
+                message: `[${e.code ?? 'internal_error'}] ${errMsg}`,
+            });
+            // 重新加入 pendingApprovals -- 允许用户重试
+            // 注:这里不重新加,因为卡片在 webview 上已经被乐观标记为"已批准/已拒绝"。
+            // 用户看到 error 提示后会手动重置或重试。
+        }
+    }
+
+    /**
+     * Phase 5:处理 view_diff 消息 -- 读原文件 + 构造 diff 内容 + 调 vscode.diff。
+     *
+     * 关键点:
+     *   1. 读原文件用 vscode.workspace.fs.readFile(失败时左边置空)
+     *   2. 构造 Untitled Uri(clawcode-diff scheme,内容存 query 参数)
+     *   3. 调 vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title)
+     *
+     * 不抛异常 -- 任何失败都给用户提示(vscode.window.showWarningMessage)。
+     */
+    private async handleViewDiff(toolName: string, argsJson: string): Promise<void> {
+        try {
+            // vscode.workspace.fs.readFile 返回 Thenable,这里 wrap 成 Promise 以对齐 ReadFileFn 签名
+            const readFileFn = (filePath: string) => Promise.resolve(
+                vscode.workspace.fs.readFile(vscode.Uri.file(filePath)),
+            );
+            const preview = await prepareDiffPreview(
+                toolName,
+                argsJson,
+                readFileFn,
+            );
+            if (!preview) {
+                vscode.window.showWarningMessage(
+                    `ClawCode: ${toolName} 不支持 diff 预览(仅 EditFile/WriteFile 支持)`,
+                );
+                return;
+            }
+            // 构造 Untitled Uri -- clawcode-diff scheme,内容由 TextDocumentContentProvider 提供
+            const leftUri = buildClawcodeDiffUri('left', preview.filePath, preview.leftContent);
+            const rightUri = buildClawcodeDiffUri('right', preview.filePath, preview.rightContent);
+            const title = `ClawCode Diff: ${preview.filePath}`;
+            await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title);
+        } catch (err) {
+            const e = err as Error;
+            vscode.window.showErrorMessage(`ClawCode: 打开 diff 视图失败 - ${e.message}`);
+        }
+    }
+
+    /**
+     * 构造 webview HTML -- 从 media/chat.html 读模板,替换占位符。
+     *
+     * 占位符(对齐 media/chat.html):
+     *   {{nonce}}       -- CSP nonce(每次 resolveWebviewView 重新生成)
+     *   {{cspSource}}   -- webview.cspSource
+     *   {{chatCssUri}}  -- media/chat.css 的 webview URI
+     *   {{chatJsUri}}   -- media/chat.js 的 webview URI
+     *
+     * CSP 策略(对齐 VSCode 推荐):
+     *   default-src 'none';
+     *   script-src 'nonce-XXX';
+     *   style-src 'nonce-XXX';
+     *   img-src ${webview.cspSource} https:;
+     *   font-src ${webview.cspSource};
+     *   connect-src ${webview.cspSource};
+     */
+    private buildHtml(nonce: string, webview: vscode.Webview, mediaDir: vscode.Uri): string {
+        const chatJsUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaDir, 'chat.js'));
+        const chatCssUri = webview.asWebviewUri(vscode.Uri.joinPath(mediaDir, 'chat.css'));
+        const cspSource = webview.cspSource;
+        const htmlPath = vscode.Uri.joinPath(mediaDir, 'chat.html').fsPath;
+        let html: string;
+        try {
+            html = fs.readFileSync(htmlPath, 'utf8');
+        } catch (err) {
+            // 文件不存在 -- fallback 到内联 HTML(保证 webview 至少能渲染)
+            console.error('[ClawCode] failed to read media/chat.html:', err);
+            html = FALLBACK_HTML;
+        }
+        return html
+            .replaceAll('{{nonce}}', nonce)
+            .replaceAll('{{cspSource}}', cspSource)
+            .replaceAll('{{chatCssUri}}', chatCssUri.toString())
+            .replaceAll('{{chatJsUri}}', chatJsUri.toString());
+    }
+
+    /** dispose 注册的资源(extension.ts deactivate 时调用)。 */
+    dispose(): void {
+        if (this.diffProviderDisposable) {
+            this.diffProviderDisposable.dispose();
+            this.diffProviderDisposable = null;
+        }
+        this.pendingApprovals.clear();
+        this.approveReqIdToInputReqId.clear();
+    }
+}
+
+/**
+ * 构造 clawcode-diff scheme 的 Uri(给 vscode.diff 用)。
+ *
+ * Uri 格式:
+ *   clawcode-diff://<side>/<base64(filePath)>?c=<base64(content)>
+ *
+ * TextDocumentContentProvider 用 decodeDiffUriContent(query) 拿内容。
+ * side 用 'left' / 'right' 作 authority,只是为了让左右 Uri 不同(否则 VSCode 视为同一文档)。
+ */
+function buildClawcodeDiffUri(side: 'left' | 'right', filePath: string, content: string): vscode.Uri {
+    const sideMark = side === 'left' ? 'L' : 'R';
+    const encodedPath = Buffer.from(filePath, 'utf-8').toString('base64');
+    const encodedContent = Buffer.from(content, 'utf-8').toString('base64');
+    return vscode.Uri.parse(
+        `${ChatViewProvider.diffScheme}://${sideMark}/${encodedPath}?c=${encodedContent}`,
+    );
+}
+
+/** 内联 fallback HTML(对齐 media/chat.html 但无占位符,直接是字符串)。 */
+const FALLBACK_HTML = /* html */ `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ClawCode Chat (fallback)</title>
+    <style>
+        body { font-family: monospace; padding: 12px; color: #f48771; background: #1e1e1e; }
+    </style>
+</head>
+<body>
+    <h1>ClawCode</h1>
+    <p>chat.html 模板缺失。请重新安装扩展或检查 media/ 目录。</p>
+</body>
+</html>`;
+
+/**
+ * 生成 32 字节随机 nonce(对齐 VSCode 推荐 base64 编码)。
+ * 每次调用产生新值,防复用。
+ */
+function generateNonce(): string {
+    return crypto.randomBytes(16).toString('base64');
+}
+
+/** Re-export 让 extension.ts 不用单独导 protocol。 */
+export type { IpcEvent };

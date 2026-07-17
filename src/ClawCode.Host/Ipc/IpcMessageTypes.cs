@@ -63,15 +63,41 @@ namespace ClawCode.Host.Ipc
 
     /// <summary>
     /// §3.2 send:发送一条用户消息,触发一轮 agent 流式输出。
-    /// Context 是可选的编辑器上下文(activeFile / languageId / selection)。
+    /// Context 是可选的编辑器上下文(activeFile / languageId / selection / diagnostics / referencedFiles)。
     /// </summary>
     public sealed record SendRequest(
         string Id,
         string Message,
         SendContext? Context = null) : IpcRequest(Id);
 
-    /// <summary>send 的可选上下文,字段全可空(对齐 §3.2 context 字段)。</summary>
-    public sealed record SendContext(string? ActiveFile = null, string? LanguageId = null, string? Selection = null);
+    /// <summary>
+    /// send 的可选上下文,字段全可空(对齐 §3.2 context 字段)。
+    /// Phase 6 起:Selection 从 string 升级为 <see cref="SelectionContext"/> 对象,
+    /// 新增 Diagnostics(最多 10 条)+ ReferencedFiles(@file:path 解析结果)。
+    /// </summary>
+    public sealed record SendContext(
+        string? ActiveFile = null,
+        string? LanguageId = null,
+        SelectionContext? Selection = null,
+        DiagnosticItem[]? Diagnostics = null,
+        string[]? ReferencedFiles = null);
+
+    /// <summary>
+    /// 选区对象(Phase 6 起)。行号统一 1-indexed,对齐 VSCode TextDocument.lineAt。
+    /// </summary>
+    public sealed record SelectionContext(string Text, int StartLine, int EndLine);
+
+    /// <summary>
+    /// 诊断条目(Phase 6 新增)。Severity 走 4 档字符串(error/warning/info/hint),
+    /// 便于跨语言消费(C# / Python / Go 都能直读)。
+    /// </summary>
+    public sealed record DiagnosticItem(
+        string Severity,
+        string Message,
+        string? Source = null,
+        int? StartLine = null,
+        int? StartColumn = null,
+        string? Code = null);
 
     /// <summary>§3.3 cancel:取消当前 send / approve。取消不算错误。</summary>
     public sealed record CancelRequest(string Id) : IpcRequest(Id);
