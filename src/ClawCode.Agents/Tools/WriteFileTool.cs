@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
 using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using ClawCode.Core.Security;
 
 namespace ClawCode.Agents.Tools
@@ -36,13 +37,17 @@ namespace ClawCode.Agents.Tools
         //   写编译产物是浪费(下次 build 覆盖掉),也防 LLM 不小心改 .git/ 破坏 VCS
         //   越界写不走这步(用户已通过越界审批/严格模式,有自己的理由)
         private readonly IgnoreFilter _ignoreFilter;
+        // Plan mode 状态 -- 非 null 且 active 时,所有写操作直接拒(返字符串不抛,跟 strictMode/approval 同款)
+        //   只在 plan mode active 时生效;ExitPlanMode approve 后 active=false,工具恢复正常
+        private readonly PlanModeState? _planMode;
 
         public WriteFileTool(
             string? workspaceRoot = null,
             IFrameworkApprovalCallback? approval = null,
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
-            SensitivePathMatcher? sensitivePaths = null)
+            SensitivePathMatcher? sensitivePaths = null,
+            PlanModeState? planMode = null)
         {
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
@@ -51,6 +56,7 @@ namespace ClawCode.Agents.Tools
             _permissions = permissions ?? new AllowAllPolicy();
             _sensitive = sensitivePaths;
             _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
+            _planMode = planMode;
         }
 
         [Description("Write content to a file. Creates the file if it does not exist, " +
@@ -74,6 +80,13 @@ namespace ClawCode.Agents.Tools
             {
                 return "[Error] WriteFile requires a non-null 'content' argument. " +
                        "If you don't have the content yet, gather it first (AskUserQuestion, ReadFile, etc.) before calling WriteFile.";
+            }
+
+            // Plan mode 门禁:active 时拒所有写操作(返字符串不抛,跟 strictMode/approval 同款)
+            //   必须先于路径解析 + approval 触发,否则会先弹越界审批才发现 plan mode 拒了,体验割裂
+            if (_planMode?.IsPlanModeActive() == true)
+            {
+                return "[Plan Mode] Plan mode is active. Call ExitPlanMode to get user approval before modifying files or running commands.";
             }
 
             // ===== Phase 4:权限策略已迁到 ToolApprovalAgent + AutoApprovalRules =====

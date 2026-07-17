@@ -406,7 +406,7 @@ namespace ClawCode.Agents
                     maxTokens is null
                         ? CompactionTriggers.MessagesExceed(20)
                         : CompactionTriggers.TokensExceed(maxTokens.Value),
-                    minimumPreservedGroups: 6),
+                    minimumPreservedGroups: 8),
                 _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "未知 SummarizationMode"),
             };
         }

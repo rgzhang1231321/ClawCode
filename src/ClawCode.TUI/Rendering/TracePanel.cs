@@ -100,6 +100,11 @@ namespace ClawCode.TUI.Rendering
             DecisionRecorded d => ("decision", $"{d.Decision} → {d.Outcome} | {Truncate(d.Context, 50)}{(d.DurationMs > 0 ? $" ({d.DurationMs}ms)" : "")}"),
             InputRequestEmitted i => ("input.request", $"{i.ToolName} req={Truncate(i.RequestId, 12)}"),
             InputRequestResolved r => ("input.resolved", $"req={Truncate(r.RequestId, 12)} outcome={r.Outcome}"),
+            BackgroundTaskLaunched l => ("bg.task.launched", $"id={l.TaskId} {Truncate(l.Description, 50)}"),
+            BackgroundTaskCompleted c => ("bg.task.completed", $"id={c.TaskId} status={c.Status} {c.ElapsedMs}ms"),
+            PlanModeEntered e => ("plan.entered", e.Reason is null ? "(no reason)" : Truncate(e.Reason, 50)),
+            PlanModeApprovalRequested r => ("plan.approval.requested", $"len={r.PlanLength} preview={Truncate(r.PlanPreview, 40)}"),
+            PlanModeExited x => ("plan.exited", $"approved={x.Approved}{(x.Feedback is not null ? " feedback=" + Truncate(x.Feedback, 40) : "")}"),
             _ => (evt.GetType().Name, ""),         // 兜底:未来加新事件不漏
         };
 

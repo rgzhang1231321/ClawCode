@@ -40,21 +40,25 @@ namespace ClawCode.Agents.Tools
     {
         private readonly SubagentFactory _factory;
         private readonly TimeSpan? _defaultTimeout;
+        // Phase 1(async upgrade):workspaceRoot 透传 -- 之前硬编码 string.Empty,子 agent 没绑工作区,
+        //   ReadFile 越界检测失效。SubagentFactory 早已支持 config.WorkspaceRoot,只缺 tool 透传。
+        private readonly string? _workspaceRoot;
 
-        public SubagentTool(SubagentFactory factory, TimeSpan? defaultTimeout = null)
+        public SubagentTool(SubagentFactory factory, TimeSpan? defaultTimeout = null, string? workspaceRoot = null)
         {
             _factory = factory ?? throw new ArgumentNullException(nameof(factory));
             _defaultTimeout = defaultTimeout;
+            _workspaceRoot = workspaceRoot;
         }
 
         /// <summary>
         /// 注册为 M.E.AI 工具的工厂方法。供 Program.cs / 测试用。
         /// 显式传 name="Subagent" —— 跟 Claude Code 工具约定一致(LLM 看到的是 Subagent 工具)。
         /// </summary>
-        public static AIFunction Create(SubagentFactory factory, TimeSpan? defaultTimeout = null)
+        public static AIFunction Create(SubagentFactory factory, TimeSpan? defaultTimeout = null, string? workspaceRoot = null)
         {
             return AIFunctionFactory.Create(
-                new SubagentTool(factory, defaultTimeout).RunSubagentAsync,
+                new SubagentTool(factory, defaultTimeout, workspaceRoot).RunSubagentAsync,
                 name: "Subagent",
                 description: "Spawn an isolated read-only subagent to investigate something and return a digest. " +
                     "The subagent can ONLY use ReadFile / Glob / Grep / Explore tools — it cannot modify files, " +
@@ -88,11 +92,11 @@ namespace ClawCode.Agents.Tools
             try
             {
                 // 每次新 handle(SubagentFactory.CreateReadOnlySubagent 内部已经独立构造 ChatClientAgent + session)
-                //   WorkspaceRoot 留空 —— 子 agent 没绑特定 workspace,让 ReadFile 走 Environment.CurrentDirectory
-                //   TODO(Phase 18.x):把主 agent 的 workspaceRoot 透传过来(但 TUI 现在传的变量名不一致,简化先不传)
-                //   MemoryStore 也先不传(Phase 18 简化版,以后接 Program.cs 时再加)
+                //   Phase 1(async upgrade):workspaceRoot 从 ctor 透传过来,子 agent ReadFile 越界检测生效
+                //   之前硬编码 string.Empty 是个 pre-existing bug,顺手修了
+                //   MemoryStore 仍不传(子 agent 不挂 memory index -- 跟 Phase 18 简化版一致)
                 var config = new SubagentConfig(
-                    WorkspaceRoot: string.Empty,
+                    WorkspaceRoot: _workspaceRoot ?? string.Empty,
                     MaxIterations: SubagentFactory.DefaultMaxIterations,
                     Timeout: _defaultTimeout);
 

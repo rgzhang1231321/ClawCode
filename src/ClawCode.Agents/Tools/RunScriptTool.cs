@@ -1,5 +1,6 @@
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -55,6 +56,8 @@ namespace ClawCode.Agents.Tools
         // Phase 17:截断器抽到 IOutputTruncator 后面用;null 时兜底 new OutputTruncator()
         //   默认 null 保兼容(老调用方不传也能跑)
         private readonly IOutputTruncator _truncator;
+        // Plan mode 状态 -- 非 null 且 active 时拒执行(返字符串不抛,跟 strictMode/approval 同款)
+        private readonly PlanModeState? _planMode;
 
         public RunScriptTool(
             string? workspaceRoot = null,
@@ -65,7 +68,8 @@ namespace ClawCode.Agents.Tools
             int maxTimeoutMs = 300_000,
             int previewLines = 50,
             IProcessRunner? runner = null,
-            IOutputTruncator? truncator = null)
+            IOutputTruncator? truncator = null,
+            PlanModeState? planMode = null)
         {
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
@@ -77,6 +81,7 @@ namespace ClawCode.Agents.Tools
             _maxTimeoutMs = maxTimeoutMs;
             _previewLines = previewLines;
             _truncator = truncator ?? new OutputTruncator();
+            _planMode = planMode;
         }
 
         [Description("Execute a script file using a whitelisted interpreter. " +
@@ -104,6 +109,12 @@ namespace ClawCode.Agents.Tools
             if (string.IsNullOrWhiteSpace(interpreter))
             {
                 return "[Error] RunScript requires a non-empty 'interpreter' argument.";
+            }
+
+            // Plan mode 门禁:active 时拒执行(返字符串不抛,跟 strictMode/approval 同款)
+            if (_planMode?.IsPlanModeActive() == true)
+            {
+                return "[Plan Mode] Plan mode is active. Call ExitPlanMode to get user approval before modifying files or running commands.";
             }
 
             // 规范化 args:null / 全空 → null;否则过滤掉空字符串

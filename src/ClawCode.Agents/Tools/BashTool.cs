@@ -1,5 +1,6 @@
 ﻿using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -64,6 +65,8 @@ namespace ClawCode.Agents.Tools
         // Phase 17:截断器抽到 IOutputTruncator 后面用;null 时兜底 new OutputTruncator()
         //   默认 null 保兼容(老调用方不传也能跑)
         private readonly IOutputTruncator _truncator;
+        // Plan mode 状态 -- 非 null 且 active 时拒所有 shell 执行(返字符串不抛,跟 strictMode/approval 同款)
+        private readonly PlanModeState? _planMode;
 
         public BashTool(
             string? workspaceRoot = null,
@@ -71,7 +74,8 @@ namespace ClawCode.Agents.Tools
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
             IProcessRunner? runner = null,
-            IOutputTruncator? truncator = null)
+            IOutputTruncator? truncator = null,
+            PlanModeState? planMode = null)
         {
             // 跟其他工具的"实例 + 构造注入"模板一致
             // permission/runner/truncator 给 null 时用安全默认(AllowAllPolicy = 全 Ask;SystemProcessRunner = 真跑;OutputTruncator = surrogate-safe)
@@ -82,6 +86,7 @@ namespace ClawCode.Agents.Tools
             _runner = runner ?? new SystemProcessRunner();
             _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
             _truncator = truncator ?? new OutputTruncator();
+            _planMode = planMode;
         }
 
         [Description("Execute a bash command and return stdout, stderr, and exit code. Subject to permission policy: 'deny' rules block immediately, 'ask' rules require explicit user approval, 'allow' rules pass through. Commands exceeding the timeout are killed (with process tree).")]
@@ -105,6 +110,13 @@ namespace ClawCode.Agents.Tools
             {
                 return $"[Blocked] bash: command contains '~' which on Windows resolves to WSL home ({System.Environment.GetEnvironmentVariable("HOME") ?? "/home/<user>"}), " +
                        "not the workspace. Use a workspace-relative path (e.g. ./scripts/x.py) or a Windows absolute path (e.g. C:\\Users\\<user>\\...).";
+            }
+
+            // Plan mode 门禁:active 时拒所有 shell 执行(返字符串不抛,跟 strictMode/approval 同款)
+            //   放最前 -- 别先跑 ContainsUnescapedTilde 之类的检查再拒,浪费
+            if (_planMode?.IsPlanModeActive() == true)
+            {
+                return "[Plan Mode] Plan mode is active. Call ExitPlanMode to get user approval before modifying files or running commands.";
             }
             // (3) Allow:直通,不问
 

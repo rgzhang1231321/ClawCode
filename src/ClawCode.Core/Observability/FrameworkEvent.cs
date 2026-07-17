@@ -63,5 +63,48 @@ namespace ClawCode.Core.Observability
         /// <param name="DurationMs">耗时,毫秒 —— 0 表示不计(同步决策 / 事件性记录)</param>
         public sealed record DecisionRecorded(string Decision, string Context, string Outcome, int DurationMs)
             : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// Phase 2(async upgrade):后台 subagent 派发(todo 异步任务对应 TaskCreate)。
+        /// 由 <see cref="ClawCode.Agents.Subagent.SubagentTaskRegistry.TryStartLaunch"/> 在 new entry 时发。
+        /// </summary>
+        /// <param name="TaskId">"sub-XXXXXX" 形式 ID</param>
+        /// <param name="Description">调用者传的描述(truncate 60 字符在展示层做)</param>
+        public sealed record BackgroundTaskLaunched(string TaskId, string Description)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// Phase 2(async upgrade):后台 subagent 走到终态(Completed/Failed/Cancelled/TimedOut)。
+        /// 由 SubagentTaskRegistry.MarkCompleted/MarkFailed/MarkCancelled/MarkTimedOut 在状态翻完时发。
+        /// </summary>
+        /// <param name="TaskId">"sub-XXXXXX"</param>
+        /// <param name="Status">终态值(Completed/Failed/Cancelled/TimedOut)</param>
+        /// <param name="ElapsedMs">从 StartedAt 到 CompletedAt 的毫秒数,Running 状态时为 0</param>
+        public sealed record BackgroundTaskCompleted(string TaskId, string Status, long ElapsedMs)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// Plan mode(Phase 26):LLM 调 EnterPlanMode 进入 plan mode。仅记 reason 供 trace,完整
+        /// 上下文(包括 plan 内容)留到 ExitPlanMode 时再 publish。
+        /// </summary>
+        public sealed record PlanModeEntered(string? Reason)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// Plan mode:LLM 调 ExitPlanMode 把 plan 交给用户审批。在调 IPlanApprovalCallback 前发,
+        /// 让 trace 面板显示"等待审批";完整 plan 内容由展示层(UIModeCallback / TUI)决定怎么显示,
+        /// 这里只记长度 + 短预览,不塞原文(plan 可能很长)。
+        /// </summary>
+        /// <param name="PlanLength">plan 文本字符数</param>
+        /// <param name="PlanPreview">plan 前 60 字符(trace 一行展示用)</param>
+        public sealed record PlanModeApprovalRequested(int PlanLength, string PlanPreview)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
+
+        /// <summary>
+        /// Plan mode:用户审批完,翻 approval 终态。Approved=false 时 Feedback 是用户给的反馈
+        /// (强制非空,UI 层 TuiPlanApprovalCallback 强制 Validate),供 LLM 拿到继续优化。
+        /// </summary>
+        public sealed record PlanModeExited(bool Approved, string? Feedback)
+            : FrameworkEvent(DateTimeOffset.UtcNow);
     }
 }

@@ -1,5 +1,6 @@
 ﻿using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -48,6 +49,8 @@ namespace ClawCode.Agents.Tools
         // Phase 17:截断器抽到 IOutputTruncator 后面用;null 时兜底 new OutputTruncator()
         //   默认 null 保兼容(老调用方不传也能跑)
         private readonly IOutputTruncator _truncator;
+        // Plan mode 状态 -- 非 null 且 active 时拒所有 shell 执行(返字符串不抛,跟 strictMode/approval 同款)
+        private readonly PlanModeState? _planMode;
 
         public PowerShellTool(
             string? workspaceRoot = null,
@@ -55,7 +58,8 @@ namespace ClawCode.Agents.Tools
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
             IProcessRunner? runner = null,
-            IOutputTruncator? truncator = null)
+            IOutputTruncator? truncator = null,
+            PlanModeState? planMode = null)
         {
             // 跟其他工具的"实例 + 构造注入"模板一致
             // permission/runner/truncator 给 null 时用安全默认(AllowAllPolicy = 全 Ask;SystemProcessRunner = 真跑;OutputTruncator = surrogate-safe)
@@ -66,6 +70,7 @@ namespace ClawCode.Agents.Tools
             _runner = runner ?? new SystemProcessRunner();
             _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
             _truncator = truncator ?? new OutputTruncator();
+            _planMode = planMode;
         }
 
         [Description("Windows primary shell - only available on Windows (not registered on Linux/macOS; use Bash there). " +
@@ -83,6 +88,11 @@ namespace ClawCode.Agents.Tools
             int? timeoutMs = null,
             CancellationToken cancellationToken = default)
         {
+            // Plan mode 门禁:active 时拒所有 shell 执行(返字符串不抛,跟 strictMode/approval 同款)
+            if (_planMode?.IsPlanModeActive() == true)
+            {
+                return "[Plan Mode] Plan mode is active. Call ExitPlanMode to get user approval before modifying files or running commands.";
+            }
             // Phase 4:policy.Evaluate + Ask 分支已迁到 ToolApprovalAgent + AutoApprovalRules
             //   工具内部不再调 policy/approval;越界 cwd 仍走 RequestOutsideWorkspaceAccessAsync
             // (4) 工作目录检查 —— 跟文件工具一模一样的模式

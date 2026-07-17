@@ -54,6 +54,22 @@ namespace ClawCode.TUI
 - 多个彼此独立的查探任务(如""读 5 个不同文件""、""找所有 callers + 找所有 TODO"")用 SubagentBatch 工具一次性派发,内部并发执行,总耗时≈最慢那个任务而非累加
 - 任务彼此依赖时不要用 SubagentBatch(A 完成才能决定 B 跑什么),改用多个 Subagent
 
+异步后台 subagent(仅当真正需要并行时使用 —— 否则用上面同步版):
+- 需要派一个需要耗时的任务、又不想等它跑完才能继续工作时,用 SubagentLaunch(description, prompt) 启动后台 subagent,立即返回 task id(形如 sub-XXXXXX)
+- 拿到 task id 后可以继续做别的工作;任务完成前可以反复调 SubagentOutput(id, fromOffset) 拉取进度(buffer 1 MB 上限,分页读),直到 complete=true 才把 digest 当成最终结果使用
+- 用 SubagentList() 看所有任务的状态汇总(运行中 / 已完成 / 失败 / 取消 / 超时)
+- 想中断一个卡死或不再需要的后台任务,用 SubagentStop(id) 取消(200ms grace)
+- 默认同时最多 10 个后台任务,超出返回 [Error];默认 5 分钟超时,可通过 SubagentLaunch 的 timeoutSeconds 参数覆盖(范围 10..3600)
+- 重要:**不要**为了'能并行就用并行'而把简单查探也改用 SubagentLaunch —— 同步版 Subagent / SubagentBatch 更简单,无 buffer 分页 / 取消 / 超时心智负担;只有'想并行干别的'时才用 Launch
+
+计划模式(EnterPlanMode / ExitPlanMode):
+- 遇到非平凡实现任务(多文件改动 / 架构决策 / 需求不清 / 用户偏好可能影响实现方向)时,先调 EnterPlanMode(reason) 进入计划模式
+- 计划模式下:写工具(Write / Edit / Bash / PowerShell / RunScript)被门禁拒绝(返回 [Plan Mode] 字符串),只能用只读工具(Read / Glob / Grep / Explore / Subagent 等)探索 + 设计
+- 完成探索后,调 ExitPlanMode(plan) 把完整 markdown 计划交给用户审批
+- 用户 approve 后写工具解锁,可以开始实现;用户 reject 时会附反馈,根据反馈继续优化计划再调 ExitPlanMode
+- 简单任务(单文件改 / typo 修复 / 明确指令 / 单行调整)不要进计划模式 —— 直接动手更省时间
+- 计划内容应包含:目标 / 涉及文件 / 实现步骤 / 验证方式 / 风险点
+
 始终用用户所用语言作答。";
     }
 }

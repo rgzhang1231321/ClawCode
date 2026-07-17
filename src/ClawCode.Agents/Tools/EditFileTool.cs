@@ -1,4 +1,5 @@
 using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using ClawCode.Core.Security;
 using System;
 using System.Collections.Generic;
@@ -46,19 +47,23 @@ namespace ClawCode.Agents.Tools
         //   Edit 改编译产物是浪费(下次 build 覆盖),也防 LLM 不小心改 .git/ 破坏 VCS
         //   越界写不走这步(用户已通过越界审批/严格模式,有自己的理由)
         private readonly IgnoreFilter _ignoreFilter;
+        // Plan mode 状态 -- 非 null 且 active 时拒所有写(返字符串不抛,跟 strictMode/approval 同款)
+        private readonly PlanModeState? _planMode;
 
         public EditFileTool(
             string? workspaceRoot = null,
             IFrameworkApprovalCallback? approval = null,
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
-            SensitivePathMatcher? sensitivePaths = null)
+            SensitivePathMatcher? sensitivePaths = null,
+            PlanModeState? planMode = null)
         {
             _paths = new WorkspacePathResolver(workspaceRoot, strictMode);
             _approval = approval;
             _permissions = permissions ?? new AllowAllPolicy();
             _sensitive = sensitivePaths;
             _ignoreFilter = IgnoreFilter.WithDefaults(workspaceRoot ?? Environment.CurrentDirectory);
+            _planMode = planMode;
         }
 
         [Description("Edit a file by replacing an exact string match with new content. " +
@@ -86,6 +91,12 @@ namespace ClawCode.Agents.Tools
             if (newContent is null)
             {
                 return "[Error] EditFile requires a non-null 'newContent' argument.";
+            }
+
+            // Plan mode 门禁:active 时拒所有写(返字符串不抛,跟 strictMode/approval 同款)
+            if (_planMode?.IsPlanModeActive() == true)
+            {
+                return "[Plan Mode] Plan mode is active. Call ExitPlanMode to get user approval before modifying files or running commands.";
             }
 
             // ===== Phase 4:权限策略已迁到 ToolApprovalAgent + AutoApprovalRules =====

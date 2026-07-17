@@ -8,6 +8,7 @@ using ClawCode.Core.Interfaces;
 using ClawCode.Core.Memory;
 using ClawCode.Core.Models;
 using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using ClawCode.Core.Security;
 using ClawCode.TUI.Approval;
 using ClawCode.TUI.Checkpoints;
@@ -108,6 +109,9 @@ namespace ClawCode.TUI
             //   TodoWrite 改 store,下一轮 SendAsync 从 store 读出全量,拼成 <system-reminder> 注入 LLM
             //   跟 ChatLoop 生命周期一致(进程内,不持久化)
             var todoStore = new TodoStore();
+            // Phase 26:PlanModeState 单例 -- EnterPlanMode/ExitPlanMode 翻状态 + 写工具门禁查状态
+            //   跟 TodoStore 同模式(进程内,不持久化),跟 ChatLoop 生命周期一致
+            var planModeState = new PlanModeState();
             var factory = new AgentFactory(chatClient, trace, approvalCallback, includeDetailedErrors, retryConfig: retryConfig, todoStore: todoStore);
 
             // ============== 6. 造 AgentConfig(含 tools) ==============
@@ -124,10 +128,10 @@ namespace ClawCode.TUI
             var sensitiveMatcher = new SensitivePathMatcher(appConfig.Tools.SecuritySensitivePatterns);
             var fileTools = DefaultTools.CreateFileToolSet(
                 workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode,
-                permissions: shellPolicy, sensitivePaths: sensitiveMatcher);
+                permissions: shellPolicy, sensitivePaths: sensitiveMatcher, planMode: planModeState);
             var shellTools = DefaultTools.CreateShellToolSet(
                 workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode,
-                permissions: shellPolicy, runner: processRunner);
+                permissions: shellPolicy, runner: processRunner, planMode: planModeState);
             var allTools = new List<AIFunction>(fileTools);
             allTools.AddRange(shellTools);
 
@@ -143,7 +147,8 @@ namespace ClawCode.TUI
                 defaultTimeoutMs: appConfig.Tools.RunScript.DefaultTimeoutMs,
                 maxTimeoutMs: appConfig.Tools.RunScript.MaxTimeoutMs,
                 previewLines: appConfig.Tools.RunScript.PreviewLines,
-                runner: processRunner).RunScriptAsync));
+                runner: processRunner,
+                planMode: planModeState).RunScriptAsync));
 
             // ============== 6.3 Web 工具(WebFetch + WebSearch) ==============
             // 共享 HttpClient —— 每次 new HttpClient 会耗尽 socket,生产级硬要求
@@ -184,17 +189,41 @@ namespace ClawCode.TUI
             //   配默认 60s timeout,防止子 agent 跑飞挂住主 agent
             //   includeDetailedErrors 走主配置开关(跟主 agent 一致,默认 false)
             var subagentFactory = new SubagentFactory(chatClient, trace, includeDetailedErrors);
-            allTools.Add(SubagentTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
+            allTools.Add(SubagentTool.Create(subagentFactory, TimeSpan.FromSeconds(60), workspaceRoot));
             // Phase 18.x:SubagentBatch 工具(并发批量派发只读子 agent)
             //   复用同一个 subagentFactory(共享 chatClient + trace),不 new 第二个
             //   跟 SubagentTool 共用 ReadOnlyToolSet(子 agent 工具白名单),区别只是并发跑 + 给每个传唯一 Name
-            allTools.Add(SubagentBatchTool.Create(subagentFactory, TimeSpan.FromSeconds(60)));
+            allTools.Add(SubagentBatchTool.Create(subagentFactory, TimeSpan.FromSeconds(60), workspaceRoot));
+
+            // ============== 6.4.7 Async Background Subagent 工具族(Phase 4-6) ==============
+            //   5 个工具:SubagentLaunch / SubagentStatus / SubagentOutput / SubagentList / SubagentStop
+            //   跟同步版 Subagent/SubagentBatch 并存 -- 默认用同步,需要并行才用 Launch
+            //   registry 单例:跟 ChatLoop 生命周期一致,5 个工具共享同一份
+            //   默认 5 min timeout(后台任务通常更重),可被 SubagentLaunch 的 timeoutSeconds 参数覆盖
+            var subagentTaskRegistry = new SubagentTaskRegistry(trace);
+            allTools.Add(SubagentLaunchTool.Create(subagentFactory, subagentTaskRegistry, workspaceRoot));
+            allTools.Add(SubagentStatusTool.Create(subagentTaskRegistry));
+            allTools.Add(SubagentOutputTool.Create(subagentTaskRegistry));
+            allTools.Add(SubagentListTool.Create(subagentTaskRegistry));
+            allTools.Add(SubagentStopTool.Create(subagentTaskRegistry));
 
             // ============== 6.4.6 Phase 4:TodoWrite 工具(任务清单管理) ==============
             //   覆盖式更新 todo 列表,ClawCode 在下一轮 SendAsync 自动注入 <system-reminder>
             //   todoStore 跟 SubagentFactory 同款:单例,跟 ChatLoop 生命周期一致
             //   注入点:agentFactory 已在 Section 5 new 时拿到同一份 todoStore(透传给 ClawCode)
             allTools.Add(TodoWriteTool.Create(todoStore));
+
+            // ============== 6.4.8 Phase 26:EnterPlanMode / ExitPlanMode 工具 ==============
+            //   EnterPlanMode 翻 planModeState.active=true,5 个写工具门禁开始拒执行
+            //   ExitPlanMode 调 TuiPlanApprovalCallback 让用户审 plan,approve 后翻 active=false
+            //   跟 TodoWrite 一样单例工具,顺序无所谓(注册完即可用)
+            // Phase 26.5:PlanFileStore -- 把 plan markdown 落盘到 ~/.clawcode/plans/plan-<shortid>.md
+            //   同 configDir 下(跟 session / memory / checkpoints 同根),目录在 store ctor 内创建
+            //   LLM 后续可读回 plan 文件 / 引用具体路径,用户也方便手动管理
+            var planApproval = new TuiPlanApprovalCallback(trace);
+            var planFileStore = new PlanFileStore(Path.Combine(configDir, "plans"));
+            allTools.Add(EnterPlanModeTool.Create(planModeState, trace));
+            allTools.Add(ExitPlanModeTool.Create(planModeState, planApproval, trace, planFileStore));
 
             // ============== 6.5 加载 MCP 工具(启动期一次性) ==============
             // McpServers 是 Dictionary<string, McpServerConfig>,key 是 server 名字
@@ -332,6 +361,8 @@ namespace ClawCode.TUI
             finally
             {
                 await chatLoop.DisposeAsync().ConfigureAwait(false);
+                // Phase 7:取消所有还在跑的后台 subagent + 等 5s 让它们清理,防进程退出后 zombie
+                await subagentTaskRegistry.DisposeAllAsync().ConfigureAwait(false);
                 await mcpSession.DisposeAsync().ConfigureAwait(false);
                 webHttp.Dispose();
             }

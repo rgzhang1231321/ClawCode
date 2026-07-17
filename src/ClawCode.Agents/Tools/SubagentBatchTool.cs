@@ -52,21 +52,24 @@ namespace ClawCode.Agents.Tools
 
         private readonly SubagentFactory _factory;
         private readonly TimeSpan? _defaultTimeout;
+        // Phase 1(async upgrade):workspaceRoot 透传 -- 跟 SubagentTool 同款修复(之前硬编码 string.Empty)
+        private readonly string? _workspaceRoot;
 
-        public SubagentBatchTool(SubagentFactory factory, TimeSpan? defaultTimeout = null)
+        public SubagentBatchTool(SubagentFactory factory, TimeSpan? defaultTimeout = null, string? workspaceRoot = null)
         {
             _factory = factory ?? throw new ArgumentNullException(nameof(factory));
             _defaultTimeout = defaultTimeout;
+            _workspaceRoot = workspaceRoot;
         }
 
         /// <summary>
         /// 注册为 M.E.AI 工具的工厂方法。供 Program.cs / 测试用。
         /// 显式传 name="SubagentBatch" —— 跟 SubagentTool 命名一致(都是动词 + 名词风格)。
         /// </summary>
-        public static AIFunction Create(SubagentFactory factory, TimeSpan? defaultTimeout = null)
+        public static AIFunction Create(SubagentFactory factory, TimeSpan? defaultTimeout = null, string? workspaceRoot = null)
         {
             return AIFunctionFactory.Create(
-                new SubagentBatchTool(factory, defaultTimeout).RunBatchAsync,
+                new SubagentBatchTool(factory, defaultTimeout, workspaceRoot).RunBatchAsync,
                 name: "SubagentBatch",
                 description: "Spawn N read-only subagents in parallel via Task.WhenAll and return their digests. " +
                     "Use when you have multiple independent investigation tasks (e.g. read 5 different files, " +
@@ -107,7 +110,7 @@ namespace ClawCode.Agents.Tools
                         try
                         {
                             var config = new SubagentConfig(
-                                WorkspaceRoot: string.Empty,
+                                WorkspaceRoot: _workspaceRoot ?? string.Empty,
                                 MaxIterations: SubagentFactory.DefaultMaxIterations,
                                 Timeout: _defaultTimeout,
                                 Name: $"Subagent-{idx + 1}/{total}");

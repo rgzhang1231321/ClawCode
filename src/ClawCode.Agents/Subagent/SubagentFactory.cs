@@ -338,6 +338,27 @@ namespace ClawCode.Agents.Subagent
                     await _trace.PublishAsync(new ToolCompleted(_config.Name ?? "Subagent", false, sw.ElapsedMilliseconds), ct).ConfigureAwait(false);
                 }
 
+                // 主动检查 cancellation -- MAF FunctionInvocation pipeline 可能吞 OCE 把 cancelled 调用
+                //   转成空 response(Success=true + 无 messages),让 SubagentHandle 错走成功路径。
+                //   这里检查 ct 状态,确保 cancellation 一定走 Success=false,SubagentLaunchTool 才能
+                //   区分 cancelled / timed_out / failed 三态
+                if (ct.IsCancellationRequested)
+                {
+                    if (cts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        return new SubagentResult(
+                            Digest: $"[Subagent timed out after {_config.Timeout!.Value.TotalMilliseconds:N0}ms]",
+                            Iterations: 0,
+                            Elapsed: sw.Elapsed,
+                            Success: false);
+                    }
+                    return new SubagentResult(
+                        Digest: $"[Subagent cancelled after {sw.ElapsedMilliseconds}ms]",
+                        Iterations: 0,
+                        Elapsed: sw.Elapsed,
+                        Success: false);
+                }
+
                 return new SubagentResult(
                     Digest: digest,
                     Iterations: iterations,

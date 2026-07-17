@@ -1,4 +1,5 @@
 ﻿using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
 using ClawCode.Core.Security;
 using Microsoft.Extensions.AI;
 using System;
@@ -38,7 +39,8 @@ namespace ClawCode.Agents.Tools
             IFrameworkApprovalCallback? approval = null,
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
-            SensitivePathMatcher? sensitivePaths = null)
+            SensitivePathMatcher? sensitivePaths = null,
+            PlanModeState? planMode = null)
         {
             return new AIFunction[]
             {
@@ -46,8 +48,8 @@ namespace ClawCode.Agents.Tools
                 // Phase 6:Write/Edit 工具显式传 name="Write"/"Edit" -- 跟 policy 规则字符串("Write(/etc/**)")
                 //   和 docs 对齐,不让 AIFunctionFactory 用方法名 "WriteFile"/"EditFile"(那是 C# 命名,不是用户认知)
                 //   policy.Evaluate(toolName, ...) 拿到的 toolName 必须跟用户配的 rule 一致才能命中
-                AIFunctionFactory.Create(new WriteFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).WriteFileAsync, name: "Write"),
-                AIFunctionFactory.Create(new EditFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths).EditFileAsync, name: "Edit"),
+                AIFunctionFactory.Create(new WriteFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths, planMode).WriteFileAsync, name: "Write"),
+                AIFunctionFactory.Create(new EditFileTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths, planMode).EditFileAsync, name: "Edit"),
                 AIFunctionFactory.Create(new GlobTool(workspaceRoot, approval, strictMode, sensitivePaths).GlobAsync),
                 AIFunctionFactory.Create(new GrepTool(workspaceRoot, approval, strictMode, sensitivePaths).GrepAsync),
             };
@@ -61,12 +63,13 @@ namespace ClawCode.Agents.Tools
             IFrameworkApprovalCallback? approval = null,
             bool strictMode = false,
             ICommandPermissionPolicy? permissions = null,
-            IProcessRunner? runner = null)
+            IProcessRunner? runner = null,
+            PlanModeState? planMode = null)
         {
             var tools = new List<AIFunction>
             {
                 AIFunctionFactory.Create(
-                    new BashTool(workspaceRoot, approval, strictMode, permissions, runner).BashAsync),
+                    new BashTool(workspaceRoot, approval, strictMode, permissions, runner, planMode: planMode).BashAsync),
             };
 
             // PowerShell 仅 Windows 启用 -- 作为 Windows 平台主 shell(非 Windows 不注册,LLM 走 Bash)
@@ -74,7 +77,7 @@ namespace ClawCode.Agents.Tools
             if (OperatingSystem.IsWindows())
             {
                 tools.Add(AIFunctionFactory.Create(
-                    new PowerShellTool(workspaceRoot, approval, strictMode, permissions, runner).PowerShellAsync));
+                    new PowerShellTool(workspaceRoot, approval, strictMode, permissions, runner, planMode: planMode).PowerShellAsync));
             }
 
             return tools.ToArray();
