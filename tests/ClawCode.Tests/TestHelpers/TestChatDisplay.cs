@@ -1,5 +1,6 @@
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
+using ClawCode.Host;
 using ClawCode.TUI.Rendering;
 using Microsoft.Extensions.AI;
 using System;

@@ -19,6 +19,12 @@
   <ItemGroup>
     <ProjectReference Include="..\ClawCode.Core\ClawCode.Core.csproj" />
     <ProjectReference Include="..\ClawCode.Agents\ClawCode.Agents.csproj" />
+    <!--
+      Phase 2:装配层。AgentHost.BuildAsync 在 Host 里,TUI 调它拼 agent + 工具 + 持久化。
+      ConfigurationBootstrapper / SessionStore / DecisionLogStore / WelcomeInfo / AgentSystemPrompt
+      都从 TUI 迁到 Host 了 —— TUI 引用 Host 拿到这些类型。
+    -->
+    <ProjectReference Include="..\ClawCode.Host\ClawCode.Host.csproj" />
   </ItemGroup>
 
   <ItemGroup>

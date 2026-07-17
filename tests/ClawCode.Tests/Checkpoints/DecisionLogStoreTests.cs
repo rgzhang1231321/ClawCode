@@ -1,5 +1,5 @@
 using ClawCode.Core.Observability;
-using ClawCode.TUI.Checkpoints;
+using ClawCode.Host.Checkpoints;
 using System;
 using System.Collections.Generic;
 using System.IO;

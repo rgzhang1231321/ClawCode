@@ -1,5 +1,6 @@
 ﻿using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
+using ClawCode.Host;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Spectre.Console;
@@ -452,20 +453,5 @@ namespace ClawCode.TUI.Rendering
                 }
             }
         }
-    }
-
-    // 欢迎屏要展示的启动上下文 —— Program 装配期填好后传进 ChatLoop
-    public sealed record WelcomeInfo
-    {
-        public string AppName { get; init; } = "ClawCode";
-        public string WorkspaceRoot { get; init; } = "";
-        public string Model { get; init; } = "";
-        public string Endpoint { get; init; } = "";
-        public int ToolCount { get; init; }
-        // MCP 加载情况:成功连接的 server 数 + 它们贡献的工具数(欢迎屏单列一行)
-        public int McpServerCount { get; init; }
-        public int McpToolCount { get; init; }
-        // Skills 加载情况:合并去重后的技能总数
-        public int SkillCount { get; init; }
     }
 }

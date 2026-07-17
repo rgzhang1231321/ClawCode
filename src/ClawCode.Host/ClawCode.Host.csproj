@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      Phase 2:装配抽象层 —— 把 TUI Program.cs 的装配逻辑抽到这里。
+      TUI 跟未来 IPC 模式共用同一份 AgentHost.BuildAsync。
+      不引 Spectre.Console:这是装配层,渲染是宿主侧的事。
+    -->
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>ClawCode.Host</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ClawCode.Core\ClawCode.Core.csproj" />
+    <ProjectReference Include="..\ClawCode.Agents\ClawCode.Agents.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      ConfigurationBootstrapper 用 ConfigurationBuilder.AddJsonFile + AddEnvironmentVariables +
+      GetSection().Bind() + GetValue<T>:Core 只引了 Microsoft.Extensions.Configuration 抽象,
+      Host 这里补上 .Json + EnvironmentVariables + .Binder 实现。
+    -->
+    <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.9" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.EnvironmentVariables" Version="10.0.9" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="10.0.9" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ClawCode.Tests" />
+  </ItemGroup>
+
+</Project>

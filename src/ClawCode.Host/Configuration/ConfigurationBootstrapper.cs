@@ -1,15 +1,18 @@
-﻿using ClawCode.Core.Models;
+using ClawCode.Core.Models;
 using Microsoft.Extensions.Configuration;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Unicode;
 
-namespace ClawCode.TUI.Configuration
+namespace ClawCode.Host.Configuration
 {
     public static class ConfigurationBootstrapper
     {
         // 加载优先级:env var(最高) > ~/.clawcode/appsettings.json > 内建默认值(最低)
-        // 首次运行且 appsettings.json 不存在 → 自动创建最小配置
+        // 首次运行且 appsettings.json 不存在 -> 自动创建最小配置
+        //
+        // Phase 2:从 ClawCode.TUI.Configuration 迁到 ClawCode.Host.Configuration
+        //   Host 装配层需要直接构造 AppConfig + 在 BuildAsync 里读它填到工具集 / WelcomeInfo 等
         public static AppConfig Load(string configDir)
         {
             // (1) 定位配置文件路径
@@ -27,7 +30,7 @@ namespace ClawCode.TUI.Configuration
 
             // (3) ConfigurationBuilder 双源:appsettings.json + env var
             //    AddEnvironmentVariables 自动将 env var 名中的 _ 映射为 :
-            //    例如 $env:LLM_API_KEY → config key "LLM:ApiKey" → Bind() 匹配 LLMConfig.ApiKey
+            //    例如 $env:LLM_API_KEY -> config key "LLM:ApiKey" -> Bind() 匹配 LLMConfig.ApiKey
             //    appsettings 优先级低,env var 同名覆盖
             var builder = new ConfigurationBuilder()
                 .SetBasePath(configDir)
@@ -45,7 +48,7 @@ namespace ClawCode.TUI.Configuration
             configRoot.GetSection("Session").Bind(appConfig.Session);
             configRoot.GetSection("Web").Bind(appConfig.Web);
             configRoot.GetSection("Skills").Bind(appConfig.Skills);
-            // 开发/调试开关 —— 默认 false(生产安全),用户可在 appsettings.json
+            // 开发/调试开关 -- 默认 false(生产安全),用户可在 appsettings.json
             //   的 "Debug" 段打开,或者通过 $env:DEBUG__INCLUDE_DETAILED_ERRORS=true
             //   (ConfigurationBuilder 自动把 env var 双下划线转嵌套 section)
             configRoot.GetSection("Debug").Bind(appConfig.Debug);
@@ -89,7 +92,7 @@ namespace ClawCode.TUI.Configuration
                         Model = Environment.GetEnvironmentVariable("LLM_MODEL") ?? "deepseek-v4-flash",
                         // FastModel:Web 工具二次摘要用的便宜模型
                         //   优先 env var LLM_FAST_MODEL(跟 Model 同样命名规则,容易记)
-                        //   留空 → 程序内降级到 Model 字段
+                        //   留空 -> 程序内降级到 Model 字段
                         FastModel = Environment.GetEnvironmentVariable("LLM_FAST_MODEL") ?? "",
                         // LLM 请求失败重试配置:默认 5 次重试 + 指数退避 + jitter
                         //   覆盖 HttpRequestException(网络层)+ 协议层 429/5xx
@@ -123,7 +126,7 @@ namespace ClawCode.TUI.Configuration
                             PreviewLines = 50
                         }
                     },
-                    // Web:SearchProvider/SearchApiKey 留空 —— WebSearch 默认不挂载,用户填了才生效
+                    // Web:SearchProvider/SearchApiKey 留空 -- WebSearch 默认不挂载,用户填了才生效
                     //   跟 LLM.ApiKey 一样,key 不落磁盘明文,引导用户 env var 或手动填
                     Web = new
                     {

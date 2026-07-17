@@ -7,10 +7,10 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace ClawCode.TUI.Checkpoints
+namespace ClawCode.Host.Checkpoints
 {
     /// <summary>
-    /// 决策日志存储 —— 把一次 /checkpoint 的全部 DecisionRecorded 快照成 markdown 文件。
+    /// 决策日志存储 -- 把一次 /checkpoint 的全部 DecisionRecorded 快照成 markdown 文件。
     /// 落盘到 <c>~/.clawcode/checkpoints/{sessionId}-{utc-timestamp}.md</c>。
     /// </summary>
     /// <remarks>
@@ -26,6 +26,9 @@ namespace ClawCode.TUI.Checkpoints
     ///   - Cleanup 是简单"删 N 天前的 .md 文件",不依赖 IMemoryStore 的 CleanupAsync
     ///
     /// 原子写:复用 Phase B 的 .tmp + Move 模式,防写到一半进程被强退导致 .md 损坏
+    ///
+    /// Phase 2:从 ClawCode.TUI.Checkpoints 迁到 ClawCode.Host.Checkpoints
+    ///   BuiltHost 要暴露 CheckpointStore 给 TUI 用,Host 必须能引用此类型
     /// </remarks>
     public sealed class DecisionLogStore
     {
@@ -34,7 +37,7 @@ namespace ClawCode.TUI.Checkpoints
         public DecisionLogStore(string checkpointDir)
         {
             _checkpointDir = checkpointDir;
-            // 不在 ctor 强制创建目录 —— 第一次写时再创建,启动空目录不浪费 IO
+            // 不在 ctor 强制创建目录 -- 第一次写时再创建,启动空目录不浪费 IO
         }
 
         /// <summary>
@@ -57,7 +60,7 @@ namespace ClawCode.TUI.Checkpoints
                 var fileName = $"{safeSession}-{ts}.md";
                 var fullPath = Path.Combine(_checkpointDir, fileName);
 
-                // 原子写:.tmp + Move —— Phase B 验证过,防强退导致 .md 损坏
+                // 原子写:.tmp + Move -- Phase B 验证过,防强退导致 .md 损坏
                 var tmpPath = fullPath + ".tmp";
                 File.WriteAllText(tmpPath, RenderMarkdown(decisions), new UTF8Encoding(false));
                 File.Move(tmpPath, fullPath, overwrite: true);

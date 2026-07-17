@@ -1,9 +1,12 @@
-﻿using ClawCode.Core.Models;
+using ClawCode.Core.Models;
 
-namespace ClawCode.TUI.Configuration
+namespace ClawCode.Host.Configuration
 {
     // 四段式配置,跟 ~/.clawcode/appsettings.json 的 4 个 section 一一对应
     // 每个字段都有内建默认值,所以 appsettings 或 env var 都不配时还能跑(但 ApiKey 空会启动时提示)
+    //
+    // Phase 2:从 ClawCode.TUI.Configuration 迁到 ClawCode.Host.Configuration
+    //   Host 装配层需要直接读 appConfig.Tools / appConfig.LLM 等字段构造工具集
     public sealed record AppConfig
     {
         public LLMConfig LLM { get; init; } = new();

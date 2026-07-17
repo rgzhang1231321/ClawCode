@@ -21,6 +21,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\ClawCode.Core\ClawCode.Core.csproj" />
     <ProjectReference Include="..\..\src\ClawCode.Agents\ClawCode.Agents.csproj" />
+    <ProjectReference Include="..\..\src\ClawCode.Host\ClawCode.Host.csproj" />
     <ProjectReference Include="..\..\src\ClawCode.TUI\ClawCode.TUI.csproj" />
   </ItemGroup>
 

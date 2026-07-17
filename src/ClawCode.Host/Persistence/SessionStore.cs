@@ -8,12 +8,16 @@ using System.Text.Json.Serialization;
 using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
-namespace ClawCode.TUI.Persistence
+
+namespace ClawCode.Host.Persistence
 {
-    // 会话文件的"信封"格式 —— JSON 形态,字段顺序无关
+    // 会话文件的"信封"格式 -- JSON 形态,字段顺序无关
     //   MAF session 状态藏在 SessionJson(紧凑 JSON 字符串,落盘不再二次 pretty-print)
     //   UpdatedAt 用 UTC ISO-8601("o" 格式),跨时区可比较
     //   CreatedAt 仅在首次保存时写入,UpdatedAt 每次覆盖
+    //
+    // Phase 2:从 ClawCode.TUI.Persistence 迁到 ClawCode.Host.Persistence
+    //   BuiltHost 要暴露 SessionStore 给 TUI 用,Host 必须能引用此类型
     public sealed record SessionFile
     {
         [JsonPropertyName("id")]
@@ -38,7 +42,7 @@ namespace ClawCode.TUI.Persistence
         public string SessionJson { get; init; } = "";
     }
 
-    // /sessions 列表项 —— 不读 session 字段(可能很大),只列元数据
+    // /sessions 列表项 -- 不读 session 字段(可能很大),只列元数据
     public sealed record SessionListItem(
         string Id,
         string Name,
@@ -78,7 +82,7 @@ namespace ClawCode.TUI.Persistence
         public string GetPath(string id) => Path.Combine(_dir, id + ".json");
 
         // 保存:覆盖写,CreatedAt 保留(若文件已存在),UpdatedAt 每次更新
-        //   name 空且新文件 → 用 SessionId 作默认名(区分用)
+        //   name 空且新文件 -> 用 SessionId 作默认名(区分用)
         public async Task SaveAsync(SessionFile file, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(file.Id))
@@ -136,13 +140,13 @@ namespace ClawCode.TUI.Persistence
                     var size = new FileInfo(path).Length;
                     items.Add(new SessionListItem(f.Id, f.Name, f.CreatedAt, f.UpdatedAt, f.Model, size));
                 }
-                catch { /* 解析坏 → 跳过 */ }
+                catch { /* 解析坏 -> 跳过 */ }
             }
             items.Sort((a, b) => b.UpdatedAt.CompareTo(a.UpdatedAt));
             return items;
         }
 
-        // 内部:读信封(不解析 SessionJson —— 太重;LoadAsync 时再 Parse 一次)
+        // 内部:读信封(不解析 SessionJson -- 太重;LoadAsync 时再 Parse 一次)
         private static async Task<SessionFile?> ReadEnvelopeAsync(string path, CancellationToken ct)
         {
             try

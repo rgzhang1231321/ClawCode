@@ -1,0 +1,404 @@
+using ClawCode.Agents;
+using ClawCode.Agents.Extensions;
+using ClawCode.Agents.Memory;
+using ClawCode.Agents.Skills;
+using ClawCode.Agents.Subagent;
+using ClawCode.Agents.Tools;
+using ClawCode.Core.Interfaces;
+using ClawCode.Core.Memory;
+using ClawCode.Core.Models;
+using ClawCode.Core.Observability;
+using ClawCode.Core.PlanMode;
+using ClawCode.Core.Security;
+using ClawCode.Host.Checkpoints;
+using ClawCode.Host.Configuration;
+using ClawCode.Host.Persistence;
+using ClawCode.Host.Prompts;
+using Microsoft.Extensions.AI;
+using OpenAI;
+using System;
+using System.ClientModel;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace ClawCode.Host
+{
+    /// <summary>
+    /// <see cref="AgentHost.BuildAsync"/> 的入参。
+    /// 宿主(TUI / 未来 IPC 进程 / 测试)负责构造这些回调/工具实例,然后调 BuildAsync 拿 <see cref="BuiltHost"/>。
+    /// </summary>
+    /// <remarks>
+    /// 设计原则:
+    ///   - Host **不**感知 Spectre.Console / AnsiConsole —— 渲染/审批 UI 是宿主侧的事。
+    ///   - 所有可注入项(trace / approval / plan approval / extra tools)都用接口抽象,
+    ///     让不同宿主各自实现一份,Host 只负责把外部依赖拼成可运行的 BuiltHost。
+    ///   - ApiKey 校验失败 / 配置缺失等"启动期错误"通过抛 <see cref="InvalidOperationException"/>
+    ///     透传给宿主,宿主(本阶段是 TUI)负责输出友好提示并退出。
+    /// </remarks>
+    public sealed record AgentHostOptions(
+        /// <summary>
+        /// 配置目录,通常是 <c>~/.clawcode</c>。用于加载 appsettings.json + 定位 memory/sessions/checkpoints 子目录。
+        /// </summary>
+        string ConfigDir,
+        /// <summary>
+        /// 共享 trace。宿主先 new 一个 <see cref="ClawCode.Agents.FrameworkTrace"/> 传进来,
+        /// BuildAsync 内部不再 new(避免 TuiApprovalCallback 等需要 trace 的组件拿到空引用)。
+        /// </summary>
+        IFrameworkTrace Trace,
+        /// <summary>
+        /// 工具审批回调(TUI 侧传 <c>TuiApprovalCallback</c>,IPC 侧传 IPC 自己的实现)。
+        /// 必填 —— 没有审批,主循环就跑不起来。
+        /// </summary>
+        IFrameworkApprovalCallback ApprovalCallback,
+        /// <summary>
+        /// Plan 审批回调(TUI 侧传 <c>TuiPlanApprovalCallback</c>,IPC 侧可传自己的 stub)。
+        /// 必填 —— ExitPlanMode 工具需要这个才能让用户审 plan。
+        /// </summary>
+        IPlanApprovalCallback PlanApprovalCallback,
+        /// <summary>
+        /// 进程内 grant 缓存。宿主在构造 ApprovalCallback 时 new 一个 WorkspaceAccessSession,
+        /// 必须把同一个实例传进来,这样 BuildAsync 内部用 + BuiltHost.WorkspaceAccess 暴露的
+        /// 是同一个对象,grant 缓存跨调用方/宿主侧能命中。
+        /// </summary>
+        WorkspaceAccessSession WorkspaceAccess,
+        /// <summary>
+        /// 宿主专属的额外工具(TUI 侧塞 AskUserQuestion / PushNotification)。
+        /// 这些工具依赖控制台 / Spectre,不能放进 Host 默认工具集 —— 由宿主 opt-in 传入。
+        /// 顺序:extra tools 排在 MCP 工具之前;MCP 工具检测同名冲突时还会带上它们的 name。
+        /// </summary>
+        IReadOnlyList<AIFunction>? ExtraTools = null,
+        /// <summary>
+        /// 用户 home 目录,用于 SkillScanner 定位 ~/.clawcode/skills 和 ~/.agents/skills。
+        /// null = <see cref="Environment.SpecialFolder.UserProfile"/>。
+        /// </summary>
+        string? UserProfile = null
+    );
+
+    /// <summary>
+    /// <see cref="AgentHost.BuildAsync"/> 的产物 —— 装配完的所有"长期存活"对象。
+    /// 宿主拿到 BuiltHost 后,自己用这些字段组装运行期组件(TUI 侧喂给 ChatLoop,IPC 侧喂给 IpcLoop)。
+    /// </summary>
+    /// <remarks>
+    /// BuiltHost 跟 ChatLoop 生命周期对齐:
+    ///   - 宿主先 dispose ChatLoop(里面关 agent + trace pump)
+    ///   - 再 dispose BuiltHost(关 MCP + 释放 HTTP 客户端)
+    /// 跟原 Program.cs 的 finally 顺序保持一致,避免 zombie MCP 子进程 / socket 泄漏。
+    /// </remarks>
+    public sealed record BuiltHost(
+        AgentFactory Factory,
+        AgentConfig Config,
+        IFrameworkTrace Trace,
+        IMemoryStore? MemoryStore,
+        SessionStore SessionStore,
+        DecisionLogStore? CheckpointStore,
+        McpSession McpSession,
+        HttpClient WebHttp,
+        SummarizationMode Summarization,
+        int? MaxTokenCompact,
+        WelcomeInfo Welcome,
+        ToolsConfig ToolsConfig,
+        WorkspaceAccessSession WorkspaceAccess,
+        SubagentTaskRegistry SubagentTaskRegistry
+    ) : IAsyncDisposable
+    {
+        /// <summary>
+        /// 按原 Program.cs:357-368 的顺序清理:
+        ///   1) 子 agent registry(取消所有还在跑的后台 subagent,等 5s 让它们清理)
+        ///   2) MCP session(关 stdio 子进程)
+        ///   3) HTTP client(释放 socket)
+        /// chatLoop.DisposeAsync 由宿主负责(在 host.DisposeAsync 之前),因为 chatLoop 是宿主侧构造的。
+        /// </summary>
+        public async ValueTask DisposeAsync()
+        {
+            await SubagentTaskRegistry.DisposeAllAsync().ConfigureAwait(false);
+            await McpSession.DisposeAsync().ConfigureAwait(false);
+            WebHttp.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Phase 2 装配入口 —— 把 TUI Program.cs 装配逻辑抽到这里,TUI 跟未来 IPC 共用。
+    /// 严格按原 Program.cs 顺序迁移,行为零变化。
+    /// </summary>
+    public static class AgentHost
+    {
+        /// <summary>
+        /// 装配一个完整的 ClawCode agent 运行时:
+        ///   - 配置加载(包含 ApiKey 校验,失败抛 <see cref="InvalidOperationException"/>)
+        ///   - LLM 客户端(主模型 + FastModel 摘要器)
+        ///   - trace 实例(由宿主传入,Host 不再 new)
+        ///   - permission policy / process runner / subagent factory / registry
+        ///   - 工具集(file / shell / web / explore / ask-user / push-notify / subagent / todo / plan-mode / read-memory / MCP)
+        ///   - skills 扫描 + skillRuntime + 技能目录
+        ///   - memory store + ReadMemory 工具
+        ///   - identity / workspace context / AgentConfig
+        ///   - SessionStore / CheckpointStore
+        ///   - WelcomeInfo 填好
+        /// 失败兜底:
+        ///   - ApiKey 空 -> 抛 <see cref="InvalidOperationException"/>(宿主负责友好提示 + return 1)
+        ///   - MCP 加载异常 -> 降级到空 session(不影响其它工具)
+        /// </summary>
+        public static async Task<BuiltHost> BuildAsync(AgentHostOptions options, CancellationToken ct = default)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            ArgumentNullException.ThrowIfNull(options.Trace);
+            ArgumentNullException.ThrowIfNull(options.ApprovalCallback);
+            ArgumentNullException.ThrowIfNull(options.PlanApprovalCallback);
+            ArgumentNullException.ThrowIfNull(options.WorkspaceAccess);
+
+            var configDir = options.ConfigDir;
+            var userProfile = options.UserProfile
+                ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            // ============== 1. 配置加载 + ApiKey 验证 ==============
+            // (从原 Program.cs:49-60 抽出,行为不变)
+            var appConfig = ConfigurationBootstrapper.Load(configDir);
+
+            if (string.IsNullOrWhiteSpace(appConfig.LLM.ApiKey))
+            {
+                // 抛异常:让宿主 catch + 输出友好提示 + return 1。
+                // 原 Program.cs 是直接 Console.Error.WriteLine + return 1,Host 这里没法 return,
+                //   把同样的错误信息塞到异常 Message 里,TUI catch 后用 ex.Message 输出。
+                throw new InvalidOperationException(
+                    "LLM.ApiKey 未配置。请通过以下任一方式设置:\n" +
+                    $"  1) 编辑 {Path.Combine(configDir, "appsettings.json")} 的 LLM.ApiKey 字段\n" +
+                    "  2) 设置环境变量 $env:LLM_API_KEY = 'your-key'");
+            }
+
+            // ============== 2. 造 IChatClient(OpenAI 兼容端点) ==============
+            // (从原 Program.cs:62-77 抽出)
+            var clientOptions = new OpenAIClientOptions { Endpoint = new Uri(appConfig.LLM.Endpoint) };
+            var openAiClient = new OpenAIClient(new ApiKeyCredential(appConfig.LLM.ApiKey), clientOptions);
+            var chatClient = openAiClient.GetChatClient(appConfig.LLM.Model).AsIChatClient();
+
+            var fastModelName = string.IsNullOrWhiteSpace(appConfig.LLM.FastModel)
+                ? appConfig.LLM.Model
+                : appConfig.LLM.FastModel;
+            var summarizerClient = openAiClient.GetChatClient(fastModelName).AsIChatClient();
+            var webSummarizer = new WebContentSummarizer(summarizerClient);
+
+            // ============== 3. trace ==============
+            // (从原 Program.cs:81 抽出;trace 由宿主传入,BuiltHost.Trace 透传)
+            IFrameworkTrace trace = options.Trace;
+
+            // ============== 4. approval + shell policy + process runner ==============
+            // (从原 Program.cs:86-98 抽出)
+            //   workspaceAccess 由宿主传入(必须是宿主构造 ApprovalCallback 时用的同一个实例,
+            //   grant 缓存才能跨调用方 / 宿主侧命中)。BuildAsync 内部不再 new。
+            var workspaceAccess = options.WorkspaceAccess;
+            IFrameworkApprovalCallback approvalCallback = options.ApprovalCallback;
+            ICommandPermissionPolicy shellPolicy = new ConfigurablePermissionPolicy(
+                allowRules: appConfig.Tools.Allow,
+                denyRules: appConfig.Tools.Deny,
+                workspaceRoot: appConfig.Workspace.Root,
+                strictMode: appConfig.Workspace.StrictMode);
+            IProcessRunner processRunner = new SystemProcessRunner();
+
+            // ============== 5. 造 AgentFactory ==============
+            // (从原 Program.cs:104-115 抽出)
+            var includeDetailedErrors = appConfig.Debug.IncludeDetailedErrors;
+            var retryConfig = appConfig.LLM.Retry ?? new LlmRetryConfig();
+            var todoStore = new TodoStore();
+            var planModeState = new PlanModeState();
+            var factory = new AgentFactory(
+                chatClient, trace, approvalCallback, includeDetailedErrors,
+                retryConfig: retryConfig, todoStore: todoStore);
+
+            // ============== 6. 造 AgentConfig(含 tools) ==============
+            // (从原 Program.cs:118-275 抽出,注意 ExtraTools 插入到 allTools 列表里)
+            var workspaceRoot = string.IsNullOrWhiteSpace(appConfig.Workspace.Root)
+                ? Environment.CurrentDirectory
+                : appConfig.Workspace.Root;
+
+            var sensitiveMatcher = new SensitivePathMatcher(appConfig.Tools.SecuritySensitivePatterns);
+            var fileTools = DefaultTools.CreateFileToolSet(
+                workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode,
+                permissions: shellPolicy, sensitivePaths: sensitiveMatcher, planMode: planModeState);
+            var shellTools = DefaultTools.CreateShellToolSet(
+                workspaceRoot: workspaceRoot, approval: approvalCallback, strictMode: appConfig.Workspace.StrictMode,
+                permissions: shellPolicy, runner: processRunner, planMode: planModeState);
+            var allTools = new List<AIFunction>(fileTools);
+            allTools.AddRange(shellTools);
+
+            // RunScript 工具
+            allTools.Add(AIFunctionFactory.Create(new RunScriptTool(
+                workspaceRoot: workspaceRoot,
+                approval: approvalCallback,
+                strictMode: appConfig.Workspace.StrictMode,
+                allowedInterpreters: appConfig.Tools.RunScript.AllowedInterpreters,
+                defaultTimeoutMs: appConfig.Tools.RunScript.DefaultTimeoutMs,
+                maxTimeoutMs: appConfig.Tools.RunScript.MaxTimeoutMs,
+                previewLines: appConfig.Tools.RunScript.PreviewLines,
+                runner: processRunner,
+                planMode: planModeState).RunScriptAsync));
+
+            // Web 工具 + HttpClient
+            var webHttp = new HttpClient { Timeout = TimeSpan.FromMilliseconds(appConfig.Web.TimeoutMs) };
+            webHttp.DefaultRequestHeaders.UserAgent.ParseAdd("ClawCode/1.0 (+https://github.com/clawcode)");
+            var webTools = DefaultTools.CreateWebToolSet(
+                http: webHttp,
+                summarizer: webSummarizer,
+                searchProviderName: appConfig.Web.SearchProvider,
+                searchApiKey: appConfig.Web.SearchApiKey,
+                searchEndpoint: appConfig.Web.SearchEndpoint,
+                maxContentLength: appConfig.Web.MaxContentLength);
+            allTools.AddRange(webTools);
+
+            // smart-explore 工具
+            allTools.Add(DefaultTools.CreateExploreTool(
+                workspaceRoot: workspaceRoot,
+                approval: approvalCallback,
+                strictMode: appConfig.Workspace.StrictMode,
+                sensitivePaths: sensitiveMatcher));
+
+            // ExtraTools (宿主注入的额外工具,例如 TUI 的 AskUserQuestion / PushNotification)
+            // 这两行要在 MCP 加载之前(allTools 已经包含它们 → builtinNames 种子才会带进去)
+            if (options.ExtraTools is { Count: > 0 })
+            {
+                allTools.AddRange(options.ExtraTools);
+            }
+
+            // Phase 18/18.x:Subagent 工具(同步批量 + 异步后台)
+            var subagentFactory = new SubagentFactory(chatClient, trace, includeDetailedErrors);
+            allTools.Add(SubagentTool.Create(subagentFactory, TimeSpan.FromSeconds(60), workspaceRoot));
+            allTools.Add(SubagentBatchTool.Create(subagentFactory, TimeSpan.FromSeconds(60), workspaceRoot));
+
+            var subagentTaskRegistry = new SubagentTaskRegistry(trace);
+            allTools.Add(SubagentLaunchTool.Create(subagentFactory, subagentTaskRegistry, workspaceRoot));
+            allTools.Add(SubagentStatusTool.Create(subagentTaskRegistry));
+            allTools.Add(SubagentOutputTool.Create(subagentTaskRegistry));
+            allTools.Add(SubagentListTool.Create(subagentTaskRegistry));
+            allTools.Add(SubagentStopTool.Create(subagentTaskRegistry));
+
+            // Phase 4:TodoWrite
+            allTools.Add(TodoWriteTool.Create(todoStore));
+
+            // Phase 26:EnterPlanMode / ExitPlanMode
+            var planFileStore = new PlanFileStore(Path.Combine(configDir, "plans"));
+            allTools.Add(EnterPlanModeTool.Create(planModeState, trace));
+            allTools.Add(ExitPlanModeTool.Create(planModeState, options.PlanApprovalCallback, trace, planFileStore));
+
+            // ============== 6.5 加载 MCP 工具(启动期一次性) ==============
+            // (从原 Program.cs:233-251 抽出)
+            McpSession mcpSession;
+            try
+            {
+                var mcpServerList = appConfig.McpServers.Select(kv => kv.Value with { Name = kv.Key }).ToList();
+                var builtinNames = allTools.Select(t => t.Name).ToList();
+                mcpSession = await McpToolsExtensions.LoadMcpServersAsync(mcpServerList, builtinNames, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[MCP] 加载阶段异常,降级到无 MCP 工具: {ex.Message}");
+                mcpSession = McpSession.Empty;
+            }
+
+            allTools.AddRange(mcpSession.Tools);
+
+            // ============== 6.6 加载 Skills ==============
+            // (从原 Program.cs:256-273 抽出)
+            var skillScanner = new SkillScanner(workspaceRoot, userProfile);
+            var skills = appConfig.Skills.Enabled
+                ? skillScanner.ScanAll()
+                : Array.Empty<SkillDescriptor>();
+            var skillToolRegistry = new SkillToolRegistry(allTools);
+            var skillRuntime = new SkillRuntime(skillToolRegistry);
+
+            if (skills.Count > 0)
+            {
+                allTools.Add(AIFunctionFactory.Create(
+                    new LoadSkillTool(skills, skillRuntime).LoadSkill));
+            }
+
+            var skillCatalog = skillRuntime.BuildCatalog(skills);
+
+            // ============== 6.6.5 长期记忆索引 + ReadMemory 工具 ==============
+            // (从原 Program.cs:280-281 抽出)
+            var memoryStore = new FileSystemMemoryStore(Path.Combine(configDir, "memory"));
+            allTools.Add(AIFunctionFactory.Create(new ReadMemoryTool(memoryStore).ReadMemoryAsync));
+
+            // ============== 6.7 身份 + 工作区上下文 ==============
+            // (从原 Program.cs:287-291 抽出)
+            var identity = new AgentIdentity();
+            var workspaceContext = new WorkspaceContext
+            {
+                ProjectName = Path.GetFileName(workspaceRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            };
+
+            // Phase 20:Summarization 字符串 -> 枚举
+            // (从原 Program.cs:295 抽出;ParseSummarization helper 在下面)
+            var summarization = ParseSummarization(appConfig.Summarization);
+            var maxTokenCompact = appConfig.MaxToken_Compact;
+
+            // ============== 7. AgentConfig + SessionStore + CheckpointStore ==============
+            // (从原 Program.cs:305-342 抽出)
+            var config = new AgentConfig
+            {
+                Id = AgentId.New(),
+                Name = "ClawCode",
+                SystemInstruction = AgentSystemPrompt.Default,
+                Identity = identity,
+                Workspace = workspaceContext,
+                WorkspaceRoot = workspaceRoot,
+                SkillCatalog = skills.Count > 0 ? skillCatalog : string.Empty,
+                Tools = allTools
+            };
+
+            // SessionStore 目录:配置空则用默认 ~/.clawcode/sessions
+            var sessionDir = string.IsNullOrWhiteSpace(appConfig.Session.Directory)
+                ? Path.Combine(configDir, "sessions")
+                : appConfig.Session.Directory;
+            var sessionStore = new SessionStore(sessionDir, appConfig.Session.MaxSaved);
+
+            var checkpointStore = new DecisionLogStore(Path.Combine(configDir, "checkpoints"));
+
+            // WelcomeInfo 填充(给宿主渲染欢迎屏用)
+            var welcome = new WelcomeInfo
+            {
+                AppName = config.Name,
+                WorkspaceRoot = workspaceRoot,
+                Model = appConfig.LLM.Model,
+                Endpoint = appConfig.LLM.Endpoint,
+                ToolCount = allTools.Count,
+                McpServerCount = mcpSession.ClientCount,
+                McpToolCount = mcpSession.Tools.Count,
+                SkillCount = skills.Count
+            };
+
+            return new BuiltHost(
+                Factory: factory,
+                Config: config,
+                Trace: trace,
+                MemoryStore: memoryStore,
+                SessionStore: sessionStore,
+                CheckpointStore: checkpointStore,
+                McpSession: mcpSession,
+                WebHttp: webHttp,
+                Summarization: summarization,
+                MaxTokenCompact: maxTokenCompact,
+                Welcome: welcome,
+                ToolsConfig: appConfig.Tools,
+                WorkspaceAccess: workspaceAccess,
+                SubagentTaskRegistry: subagentTaskRegistry
+            );
+        }
+
+        // Phase 20:把 AppConfig.Summarization 字符串("off"/"truncate"/"llm")转成 AgentFactory.SummarizationMode
+        //   解析失败(空 / 拼错 / 大小写错)-> 降级到 Truncate(最稳,无 LLM 开销)
+        //   不抛:配置错不能阻止 agent 启动
+        // (从原 Program.cs:375-385 抽出)
+        private static SummarizationMode ParseSummarization(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return SummarizationMode.Truncate;
+            return raw.Trim().ToLowerInvariant() switch
+            {
+                "off" => SummarizationMode.Off,
+                "truncate" => SummarizationMode.Truncate,
+                "llm" => SummarizationMode.Llm,
+                _ => SummarizationMode.Truncate,   // 兜底:未知值走 Truncate,稳
+            };
+        }
+    }
+}

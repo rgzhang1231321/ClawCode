@@ -3,6 +3,7 @@
     <Project Path="src/ClawCode.Agents/ClawCode.Agents.csproj" />
     <Project Path="src/ClawCode.Core/ClawCode.Core.csproj" />
     <Project Path="src/ClawCode.Gateway/ClawCode.Gateway.csproj" />
+    <Project Path="src/ClawCode.Host/ClawCode.Host.csproj" />
     <Project Path="src/ClawCode.TUI/ClawCode.TUI.csproj" />
   </Folder>
   <Folder Name="/tests/">

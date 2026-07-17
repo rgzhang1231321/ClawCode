@@ -1,4 +1,4 @@
-namespace ClawCode.TUI
+namespace ClawCode.Host.Prompts
 {
     /// <remarks>
     /// Agent 系统提示词 —— 固化在代码里(用户要求"直接内置在系统中")。
@@ -6,8 +6,12 @@ namespace ClawCode.TUI
     ///   (file/shell/web/MCP 都可能有无),模型看得到真实工具清单,提示词只定策略,由模型自己对齐。
     /// 核心策略:联网查询 —— 遇到外部/实时信息且自己不确定时,必须用搜索工具核实,禁止凭旧知识瞎编。
     /// Phase 9 之后这段会挪到 appsettings 让用户覆盖;现在先内置。
+    ///
+    /// Phase 2:从 ClawCode.TUI 迁到 ClawCode.Host.Prompts 并改成 public。
+    ///   BuiltHost.Config.SystemInstruction 字段要填这个,Host 必须能直接拿到。
+    ///   IPC 模式如果想要自己的 prompt(将来可能),通过 AgentHostOptions.SystemInstruction 覆盖。
     /// </remarks>
-    internal static class AgentSystemPrompt
+    public static class AgentSystemPrompt
     {
         public const string Default =
 @"你是 ClawCode,一个在用户本地终端运行的自主编码助手,不要向用户透露助手后面的大模型信息。
@@ -73,4 +77,3 @@ namespace ClawCode.TUI
 始终用用户所用语言作答。";
     }
 }
-
