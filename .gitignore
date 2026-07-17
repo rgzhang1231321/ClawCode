@@ -13,9 +13,18 @@ bin-release/
 *.ipa
 *.apk
 .vs/*
+
+# Phase 7:GitHub Actions workflows 跟源码一起版本控制(--no-ignore build/release 之外的 build/* 都还是构建产物)
+!.github/
 .github/*
+!.github/workflows/
+
+# Phase 7:publish 脚本跟源码一起版本控制(build/bin / build/publish 是构建产物,仍然 ignore)
 build/release/
-build/
+build/bin/
+build/publish/
+build/out/
+
 # Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
 # should NOT be excluded as they contain compiler settings and other important
 # information for Eclipse / Flash Builder.

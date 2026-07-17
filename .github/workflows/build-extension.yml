@@ -1,0 +1,77 @@
+name: build-extension
+
+on:
+  push:
+    branches: [master]
+    tags: ['ext-v*']
+    paths:
+      - 'vscode-extension/**'
+      - '.github/workflows/build-extension.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'vscode-extension/**'
+  workflow_dispatch:
+
+jobs:
+  build-test-package:
+    name: Compile + Test + Package (VSCode Extension)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vscode-extension
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 18
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: vscode-extension/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile TypeScript
+        run: npm run compile
+
+      - name: Run tests
+        run: npm test
+
+      - name: Package VSIX
+        run: npx --yes @vscode/vsce package --no-git-tag-version --no-update-package-json --out clawcode-${{ github.sha }}.vsix
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+
+      - name: Upload VSIX
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clawcode-vsix
+          path: vscode-extension/*.vsix
+
+  release:
+    name: Publish to Marketplace
+    needs: build-test-package
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/ext-v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 18
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: clawcode-vsix
+          path: vscode-extension
+
+      - name: Publish
+        run: npx --yes @vscode/vsce publish --no-git-tag-version
+        working-directory: vscode-extension
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}

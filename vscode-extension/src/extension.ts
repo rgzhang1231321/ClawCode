@@ -23,6 +23,7 @@ import {
     SendRequest,
 } from './protocol';
 import { nextRequestId } from './ndjsonCodec';
+import { resolveClawCodeExecutable, formatResolveFailure } from './clawcodePath';
 
 /** 模块级单例(单 webview + 单 process,Phase 4 不支持多 session)。 */
 let clawProcess: ClawCodeProcess | null = null;
@@ -52,10 +53,17 @@ export function activate(context: vscode.ExtensionContext): void {
             await vscode.commands.executeCommand('workbench.view.extension.clawcode');
         }),
         vscode.commands.registerCommand('clawcode.restartCli', async () => {
-            if (!clawProcess) return;
-            outputChannel?.appendLine('[cmd] restartCli requested');
-            await clawProcess.dispose();
-            clawProcess = createProcess();
+            if (!clawProcess) {
+                // createProcess 失败过(路径找不到)-- 用户改了配置后点 restart 重试
+                const next = createProcess();
+                if (!next) return;
+                clawProcess = next;
+            } else {
+                outputChannel?.appendLine('[cmd] restartCli requested');
+                await clawProcess.dispose();
+                clawProcess = createProcess();
+                if (!clawProcess) return;
+            }
             viewProvider?.bindProcess(clawProcess);
             clawProcess.start();
             await handshake(context);
@@ -93,6 +101,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
     // 4) 启动子进程 + 握手
     clawProcess = createProcess();
+    if (!clawProcess) {
+        // createProcess 内部已经弹了配置提示 -- 不再尝试握手
+        outputChannel?.appendLine('[activate] CLI 可执行文件未找到,等待用户配置');
+        return;
+    }
     viewProvider.bindProcess(clawProcess);
     clawProcess.start();
     handshake(context).catch((err) => {
@@ -146,13 +159,37 @@ export function activate(context: vscode.ExtensionContext): void {
  *   - clawcode.executablePath:CLI 可执行文件路径(默认 'clawcode')
  *   - clawcode.requestTimeoutMs:单请求超时(默认 60000)
  *   - ApiKey 通过环境变量透传(不在 settings 里出现)
+ *
+ * Phase 7:走 resolveClawCodeExecutable 校验路径 -- 文件不存在 / PATH 找不到时弹友好提示,
+ *   避免用户看到晦涩的 spawn ENOENT。
  */
-function createProcess(): ClawCodeProcess {
+function createProcess(): ClawCodeProcess | null {
     const config = vscode.workspace.getConfiguration('clawcode');
-    const executable = config.get<string>('executablePath', 'clawcode');
+    const configuredPath = config.get<string>('executablePath', 'clawcode');
     const requestTimeoutMs = config.get<number>('requestTimeoutMs', 60_000);
     const restartMax = config.get<number>('restartMaxAttempts', 3);
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+
+    // 路径解析 -- 校验 config 路径文件存在 / fallback 到 CLAWCODE_PATH / PATH 查找
+    //   config 默认值 'clawcode' 走 PATH 查找分支;如果用户改成绝对路径,会校验文件存在
+    const resolved = resolveClawCodeExecutable({
+        configPath: configuredPath,
+        envPath: process.env.CLAWCODE_PATH,
+    });
+    if (!resolved.found) {
+        // 路径没找到 -- 弹提示,不再 spawn(否则只看到 ENOENT 不知所以)
+        const reason = formatResolveFailure(resolved.reason ?? 'path_not_found');
+        outputChannel?.appendLine(`[resolve] ${reason}`);
+        void vscode.window.showErrorMessage(
+            `ClawCode: ${reason}`,
+            '打开设置',
+        ).then((choice) => {
+            if (choice === '打开设置') {
+                void vscode.commands.executeCommand('workbench.action.openSettings', 'clawcode.executablePath');
+            }
+        });
+        return null;
+    }
 
     // 透传环境变量:ClawCode 配置层读 LLM_API_KEY 等变量
     // 不在 settings.json 暴露 ApiKey(对齐反模式 "ApiKey 出现在 settings")
@@ -160,7 +197,10 @@ function createProcess(): ClawCodeProcess {
     const env: NodeJS.ProcessEnv = { ...process.env };
 
     return new ClawCodeProcess({
-        executable,
+        // 走 resolved.path -- 可能是 config 给的绝对路径,也可能是 PATH 找到的全路径
+        //   如果是 config='clawcode' 默认值且 PATH 找到 clawcode,resolved.path 是全路径
+        //   如果 PATH 没找到但 config 给的绝对路径存在,resolved.path 是那个绝对路径
+        executable: resolved.path ?? configuredPath,
         cwd: workspaceRoot,
         requestTimeoutMs,
         maxRestartAttempts: restartMax,

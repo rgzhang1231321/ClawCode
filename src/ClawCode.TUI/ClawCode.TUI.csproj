@@ -7,12 +7,27 @@
     <Nullable>enable</Nullable>
     <RootNamespace>ClawCode.TUI</RootNamespace>
 
-    <!-- 发布配置 -->
-    <PublishReadyToRun>true</PublishReadyToRun>
+    <!--
+      Phase 7:发布配置(单文件 + self-contained)。
+
+      PublishSingleFile=true            把托管程序集 + 入口 dll 捆成单可执行文件(clawcode.exe / clawcode)。
+      IncludeNativeLibrariesForSelfExtract=true
+                                        把 native lib(runtimes/<rid>/native/*)也塞进单文件
+                                        (.NET 8+ 默认是分离的,导致单文件旁还要带一堆 dll)。
+      PublishReadyToRun=false           R2R 会绑 RID + 增大体积,默认关;发布时通过 -p:PublishReadyToRun=true 启用。
+      PublishTrimmed=false              trim 跟 MAF / Spectre 的反射不兼容,保持关闭。
+      SelfContained=true                不要求目标机装 .NET runtime。
+      AssemblyName=clawcode             输出文件名固定 clawcode(无 .TUI 后缀),跟 PATH 发现一致。
+
+      RuntimeIdentifier 不在 csproj 里固定(让 publish 命令通过 -r 参数指定三平台):
+        -r win-x64 / -r linux-x64 / -r osx-x64 / -r osx-arm64
+      这样 dotnet build 默认仍按当前平台跑(开发体验不变)。
+    -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishReadyToRun>false</PublishReadyToRun>
     <PublishTrimmed>false</PublishTrimmed>
-    <PublishSingleFile>false</PublishSingleFile>
     <SelfContained>true</SelfContained>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>clawcode</AssemblyName>
   </PropertyGroup>
 

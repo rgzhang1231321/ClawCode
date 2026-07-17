@@ -4,9 +4,36 @@
   "description": "ClawCode AI agent 集成 -- 在 VSCode 里驱动 ClawCode CLI 完成 coding 任务。",
   "version": "0.1.0",
   "publisher": "clawcode",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.85.0",
+    "node": ">=18.0.0"
+  },
+  "icon": "media/claw-icon.png",
+  "galleryBanner": {
+    "color": "#1e1e1e",
+    "theme": "dark"
+  },
+  "badges": [],
+  "keywords": [
+    "ai",
+    "agent",
+    "claude",
+    "chat",
+    "coding-assistant"
+  ],
+  "qna": false,
+  "sponsor": {
+    "url": "https://github.com/sponsors/clawcode"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/clawcode/clawcode.git",
+    "directory": "vscode-extension"
+  },
+  "homepage": "https://github.com/clawcode/clawcode",
+  "bugs": {
+    "url": "https://github.com/clawcode/clawcode/issues"
   },
   "extensionKind": [
     "ui",
@@ -25,7 +52,7 @@
   "activationEvents": [
     "onStartupFinished"
   ],
-  "main": "./out/extension.js",
+  "main": "./out/src/extension.js",
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -42,7 +69,7 @@
           "type": "webview",
           "id": "clawcode.chatView",
           "name": "Chat",
-          "icon": "media/claw-icon.svg",
+          "icon": "media/claw-icon.png",
           "contextualTitle": "ClawCode Chat",
           "visibility": "visible"
         }
@@ -124,12 +151,14 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "node ./out/test/runTest.js"
+    "test": "node ./out/test/runTest.js",
+    "package": "vsce package --no-git-tag-version --no-update-package-json"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.6",
     "@types/node": "^18.19.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
     "mocha": "^10.2.0",
     "typescript": "^5.3.0"
   }

@@ -1,0 +1,113 @@
+name: build-cli
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/build-cli.yml'
+      - 'build/publish.ps1'
+      - 'build/publish.sh'
+      - 'ClawCode.slnx'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/build-cli.yml'
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build + Test (.NET)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        run: dotnet restore ClawCode.slnx
+
+      - name: Build
+        run: dotnet build ClawCode.slnx --no-restore --configuration Release
+
+      - name: Test
+        run: dotnet test ClawCode.slnx --no-build --configuration Release --logger "trx;LogFileName=tests.trx"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-test-results
+          path: '**/TestResults/*.trx'
+
+  publish-cross-platform:
+    name: Publish (${{ matrix.rid }})
+    needs: build-and-test
+    runs-on: ${{ matrix.os }}
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            script: ./build/publish.sh
+          - os: windows-latest
+            rid: win-x64
+            script: powershell -File ./build/publish.ps1
+          - os: macos-latest
+            rid: osx-x64
+            script: ./build/publish.sh
+          - os: macos-latest
+            rid: osx-arm64
+            script: ./build/publish.sh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish single-file
+        run: ${{ matrix.script }} -r ${{ matrix.rid }} --clean
+        shell: bash
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clawcode-${{ matrix.rid }}
+          path: build/bin/${{ matrix.rid }}/
+
+  release:
+    name: Attach to GitHub Release
+    needs: publish-cross-platform
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Zip artifacts
+        run: |
+          mkdir -p release
+          for dir in artifacts/clawcode-*; do
+            name=$(basename "$dir")
+            (cd "$dir" && zip -r "../../release/${name}.zip" .)
+          done
+          ls -lh release/
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.zip
+          fail_on_unmatched_files: true
