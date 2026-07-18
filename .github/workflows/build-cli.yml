@@ -77,7 +77,9 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Publish single-file
-        run: ${{ matrix.script }} -r ${{ matrix.rid }} --clean
+        # Phase 8:publish.ps1 / publish.sh 已经在脚本内部清理 publish 目录,不需要 --clean flag
+        #   旧的 --clean 调用是 pre-existing bug,会 throw "未知参数"
+        run: ${{ matrix.script }} ${{ matrix.rid }}
         shell: bash
 
       - name: Upload artifact
