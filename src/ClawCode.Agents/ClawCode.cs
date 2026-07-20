@@ -90,6 +90,12 @@ namespace ClawCode.Agents
 
         public string Name => string.IsNullOrWhiteSpace(_config.Name) ? "ClawCode" : _config.Name;
 
+        /// <summary>
+        /// 内部 MAF <c>AIAgent</c> 引用 —— 仅供 Phase 1.3 <c>NamedAgentRegistry</c> 装配层取出注册。
+        /// 平时调用方用 <see cref="IClawAgent"/> 接口即可,无需触达 MAF 类型。
+        /// </summary>
+        public Microsoft.Agents.AI.AIAgent InnerAgent => _innerAgent;
+
         public SessionId CurrentSessionId => _sessionId;
 
         /// <summary>

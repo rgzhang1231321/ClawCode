@@ -1,6 +1,7 @@
 using ClawCode.Agents;
 using ClawCode.Agents.Extensions;
 using ClawCode.Agents.Memory;
+using ClawCode.Agents.Orchestration;
 using ClawCode.Agents.Skills;
 using ClawCode.Agents.Subagent;
 using ClawCode.Agents.Tools;
@@ -253,6 +254,19 @@ namespace ClawCode.Host
                 strictMode: appConfig.Workspace.StrictMode,
                 sensitivePaths: sensitiveMatcher));
 
+            // NotebookEdit 工具(条件注册:仅当工作区根目录直下存在 .ipynb 才挂)
+            //   避免给非 notebook 项目暴露无用工具,符合 Claude Code NotebookEdit 的行为
+            if (WorkspaceHasIpynb(workspaceRoot))
+            {
+                allTools.Add(DefaultTools.CreateNotebookEditTool(
+                    workspaceRoot: workspaceRoot,
+                    approval: approvalCallback,
+                    strictMode: appConfig.Workspace.StrictMode,
+                    permissions: shellPolicy,
+                    sensitivePaths: sensitiveMatcher,
+                    planMode: planModeState));
+            }
+
             // ExtraTools (宿主注入的额外工具,例如 TUI 的 AskUserQuestion / PushNotification)
             // 这两行要在 MCP 加载之前(allTools 已经包含它们 → builtinNames 种子才会带进去)
             if (options.ExtraTools is { Count: > 0 })
@@ -271,6 +285,18 @@ namespace ClawCode.Host
             allTools.Add(SubagentOutputTool.Create(subagentTaskRegistry));
             allTools.Add(SubagentListTool.Create(subagentTaskRegistry));
             allTools.Add(SubagentStopTool.Create(subagentTaskRegistry));
+
+            // Phase 1.3:Workflow 工具(Orchestrate)—— 装配命名 agent 字典 + MafOrchestrator。
+            //   命名 agent 配置从 appsettings.json 的 Workflow:Agents[] 读,
+            //   每条 NamedWorkflowAgent 展开成一个 ChatClientAgent(走同一 factory + tool whitelist),
+            //   一次性灌进 NamedAgentRegistry(单例),由 Workflow 和 Phase 2 Team 共享。
+            var namedAgents = BuildNamedAgentsFromConfig(factory, appConfig, allTools, chatClient, trace);
+            var namedRegistry = new ClawCode.Agents.Factory.NamedAgentRegistry(namedAgents);
+            var orchestrator = new MafOrchestrator(namedAgents, trace);
+            allTools.Add(OrchestrateTool.Create(
+                orchestrator,
+                trace,
+                defaultTimeout: appConfig.Workflow.DefaultTimeout));
 
             // Phase 4:TodoWrite
             allTools.Add(TodoWriteTool.Create(todoStore));
@@ -399,6 +425,116 @@ namespace ClawCode.Host
                 "llm" => SummarizationMode.Llm,
                 _ => SummarizationMode.Truncate,   // 兜底:未知值走 Truncate,稳
             };
+        }
+
+        // 仅扫根目录直下(非递归)——启用判断要快,深扫大仓不划算
+        //   决策:用户要求"根目录下存在 .ipynb"→ TopDirectoryOnly(非递归)
+        //   workspaceRoot 不存在 / 无权限 → 静默返 false(让 NotebookEdit 不注册,不影响其它工具)
+        private static bool WorkspaceHasIpynb(string workspaceRoot)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(workspaceRoot) || !Directory.Exists(workspaceRoot))
+                {
+                    return false;
+                }
+                return Directory.EnumerateFiles(workspaceRoot, "*.ipynb", SearchOption.TopDirectoryOnly).Any();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Phase 1.3:从 appsettings.json 的 Workflow:Agents[] 造命名 agent 字典。
+        //   每条 NamedWorkflowAgent 展开成一个 ChatClientAgent(走同一 AgentFactory.Create 路径,
+        //   复用 SystemPromptBuilder + pipeline + 工具集,plan §1.5 "只复用不重写")。
+        //   Tools 字段 = 工具白名单(从 allTools 按名字挑),null = 用全部 allTools,空数组 = 显式不给任何工具。
+        //   Model 字段:Phase 1.3 阶段所有命名 agent 共用全局 IChatClient(每个 agent 单独造 IChatClient
+        //   留 Phase 1.4+ / Phase 3 真有多模型路由需求时再做);非空 Model 字段当前阶段忽略(只 log 一次提示)。
+        private static IReadOnlyDictionary<string, Microsoft.Agents.AI.AIAgent> BuildNamedAgentsFromConfig(
+            AgentFactory factory,
+            AppConfig appConfig,
+            IReadOnlyList<AIFunction> allTools,
+            IChatClient sharedChatClient,
+            IFrameworkTrace trace)
+        {
+            var result = new Dictionary<string, Microsoft.Agents.AI.AIAgent>(StringComparer.Ordinal);
+            var configured = appConfig.Workflow?.Agents;
+            if (configured is null || configured.Count == 0)
+            {
+                return result;
+            }
+
+            var toolsByName = allTools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+            foreach (var named in configured)
+            {
+                if (string.IsNullOrWhiteSpace(named.Name))
+                {
+                    continue;
+                }
+                if (result.ContainsKey(named.Name))
+                {
+                    continue;
+                }
+
+                // 工具白名单解析
+                IReadOnlyList<AIFunction> agentTools;
+                if (named.Tools is null)
+                {
+                    // null = 继承默认工具集(主 agent 那套)
+                    agentTools = allTools;
+                }
+                else if (named.Tools.Count == 0)
+                {
+                    agentTools = Array.Empty<AIFunction>();
+                }
+                else
+                {
+                    var picked = new List<AIFunction>(named.Tools.Count);
+                    foreach (var toolName in named.Tools)
+                    {
+                        if (toolsByName.TryGetValue(toolName, out var tool))
+                        {
+                            picked.Add(tool);
+                        }
+                        // 找不到的工具名静默跳过(装配期常见:配了 MCP 工具但还没加载,
+                        //   named agent 后续使用报错而非启动挂掉)
+                    }
+                    agentTools = picked;
+                }
+
+                var config = new AgentConfig
+                {
+                    Name = named.Name,
+                    // systemPrompt:空 = 走 AgentSystemPrompt.Default;非空 = 用 named agent 自己的提示
+                    SystemInstruction = string.IsNullOrWhiteSpace(named.SystemPrompt)
+                        ? AgentSystemPrompt.Default
+                        : named.SystemPrompt,
+                    Tools = agentTools,
+                    Workspace = new WorkspaceContext
+                    {
+                        ProjectName = Path.GetFileName(
+                            (appConfig.Workspace.Root ?? string.Empty).TrimEnd(
+                                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                    }
+                };
+
+                IClawAgent clawAgent = factory.Create(config);
+                if (clawAgent is not ClawCode.Agents.ClawCode concrete)
+                {
+                    continue;
+                }
+                // 用公开的 InnerAgent 属性拿到 MAF AIAgent —— MafOrchestrator / LoopAgent 都需要
+                var aiAgent = concrete.InnerAgent;
+                if (!string.IsNullOrWhiteSpace(named.Model))
+                {
+                    // 1.3 阶段所有 agent 共用全局 chatClient,Model 字段留待 1.4+ 真有多模型路由时实现。
+                    // 装配期静默:不打 log(避免 chatClient 切换时和 LLM 路由串扰)。
+                }
+                result[named.Name] = aiAgent;
+            }
+            return result;
         }
     }
 }
