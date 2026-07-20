@@ -48,6 +48,8 @@ namespace ClawCode.Host.Configuration
             configRoot.GetSection("Session").Bind(appConfig.Session);
             configRoot.GetSection("Web").Bind(appConfig.Web);
             configRoot.GetSection("Skills").Bind(appConfig.Skills);
+            // Phase 1 调度子系统:5 个工具共享 SchedulingConfig
+            configRoot.GetSection("Scheduling").Bind(appConfig.Scheduling);
             // Phase 1.4:Workflow 配置绑定 —— Agents / MaxConcurrent / DefaultTimeout 三字段
             //   (NamedWorkflowAgent 数组的 model / systemPrompt / tools 留给装配层 AgentHost.BuildAsync
             //   解释成 AIAgent,Bootstrapper 只做 record 层的强类型 Bind)
@@ -147,6 +149,21 @@ namespace ClawCode.Host.Configuration
                     //   "off"      = 不压缩,history 无限增长(短会话 / debug 用)
                     //   "truncate" = 限 40 条,丢最老的(默认,轻量,无 LLM 开销)
                     //   "llm"      = 调 LLM 压成摘要 + 保留最后 6 条(长会话保语义,有 LLM 调用成本)
+                    // Phase 1 调度子系统默认配置 -- 5 个工具(CronCreate/CronDelete/CronList/ScheduleWakeup/Monitor)
+                    //   一律 UTC 存储,展示时按 Timezone 字段转换;保守默认值
+                    Scheduling = new
+                    {
+                        Enabled = true,
+                        MaxJobs = 32,
+                        PersistJobs = true,
+                        CronPersistFile = "",
+                        DefaultMonitorTimeoutMs = 60_000,
+                        MaxMonitorDurationMs = 3_600_000,
+                        AllowShellInMonitor = false,
+                        MaxWakeupLeadTimeMs = 7 * 24 * 3600 * 1000,
+                        Allow = Array.Empty<string>(),
+                        Deny = Array.Empty<string>()
+                    },
                     Summarization = "truncate",
                     // Phase 22:Llm 档按 token 触发压缩的阈值(非系统消息 token 数 > 该值时触发)
                     //   30000 ≈ 大多数 LLM context window 128k 的 ~23%,留 4-5 倍空间给 system prompt + 工具结果
