@@ -4,6 +4,7 @@ using ClawCode.Agents.Memory;
 using ClawCode.Agents.Orchestration;
 using ClawCode.Agents.Skills;
 using ClawCode.Agents.Subagent;
+using ClawCode.Agents.Team;
 using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Memory;
@@ -298,6 +299,28 @@ namespace ClawCode.Host
                 trace,
                 defaultTimeout: appConfig.Workflow.DefaultTimeout));
 
+            // Phase 2:Team 工具(SendMessage / Broadcast / ReadInbox / AwaitReply)——
+            //   进程内 peer-to-peer 通信。复用 namedRegistry(与 Workflow 共享命名 agent 字典)。
+            //   sendToAgent 委托:按名字取命名 agent → RunAsync 跑消息 → 抽最后一条 Assistant 文本。
+            //   BackgroundAgentsProvider 不适用(见 project_clawcode_maf_discoveries 第 3 条),
+            //   纯 Channel<TeamMessage> 自实现(InProcessTeamBus)。
+            var teamInbox = new ChannelTeamInbox();
+            var teamBus = new InProcessTeamBus(
+                selfAgentName: "Main",
+                sendToAgent: async (toName, body, teamCt) =>
+                {
+                    var agent = (Microsoft.Agents.AI.AIAgent)namedRegistry.GetRequired(toName);
+                    var response = await agent.RunAsync(body, session: null, options: null, cancellationToken: teamCt).ConfigureAwait(false);
+                    return ExtractAgentText(response);
+                },
+                inbox: teamInbox,
+                knownAgentNames: namedRegistry.Names,
+                defaultTimeout: appConfig.Team.DefaultReplyTimeout);
+            allTools.Add(SendMessageTool.Create(teamBus, trace));
+            allTools.Add(BroadcastTool.Create(teamBus, trace));
+            allTools.Add(ReadInboxTool.Create(teamBus, trace));
+            allTools.Add(AwaitReplyTool.Create(teamBus, trace, defaultReplyTimeout: appConfig.Team.DefaultReplyTimeout));
+
             // Phase 4:TodoWrite
             allTools.Add(TodoWriteTool.Create(todoStore));
 
@@ -535,6 +558,26 @@ namespace ClawCode.Host
                 result[named.Name] = aiAgent;
             }
             return result;
+        }
+
+        /// <summary>
+        /// 从 <see cref="Microsoft.Agents.AI.AgentResponse"/> 抽取最后一条 Assistant 消息的纯文本。
+        /// InProcessTeamBus 的 sendToAgent 委托用它把 worker agent 回复转成 <see cref="TeamMessage.Body"/>。
+        /// </summary>
+        private static string ExtractAgentText(Microsoft.Agents.AI.AgentResponse response)
+        {
+            var lastAssistant = response.Messages.LastOrDefault(m => m.Role == ChatRole.Assistant);
+            if (lastAssistant is null) return string.Empty;
+            var sb = new System.Text.StringBuilder();
+            foreach (var c in lastAssistant.Contents ?? Enumerable.Empty<AIContent>())
+            {
+                if (c is TextContent t && !string.IsNullOrEmpty(t.Text))
+                {
+                    if (sb.Length > 0) sb.AppendLine();
+                    sb.Append(t.Text);
+                }
+            }
+            return sb.ToString();
         }
     }
 }

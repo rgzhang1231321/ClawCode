@@ -19,6 +19,9 @@ namespace ClawCode.Host.Configuration
         // Phase 1.4:Workflow 配置 —— 命名 agent 列表 + maxConcurrent + defaultTimeout。
         //   命名 agent 注册到 NamedAgentRegistry(单例),由 Workflow 和 Phase 2 Team 共享。
         public WorkflowOptions Workflow { get; init; } = new();
+        // Phase 2.5:Team 配置 —— 只承载 timeout / 并发上限等 team 特有 config。
+        //   命名 agent 字典不在这里重复定义,统一在 Workflow.Agents(plan §2.5 + §1.5)。
+        public TeamOptions Team { get; init; } = new();
         // McpServers 用 Dictionary<string, McpServerConfig> 而不是 List:
         //   JSON 形态 {"name": {...}} 是 dict,key 就是 server 名字(贴 Claude Desktop 标准)
         public Dictionary<string, McpServerConfig> McpServers { get; init; } = new();

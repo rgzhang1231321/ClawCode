@@ -52,6 +52,9 @@ namespace ClawCode.Host.Configuration
             //   (NamedWorkflowAgent 数组的 model / systemPrompt / tools 留给装配层 AgentHost.BuildAsync
             //   解释成 AIAgent,Bootstrapper 只做 record 层的强类型 Bind)
             configRoot.GetSection("Workflow").Bind(appConfig.Workflow);
+            // Phase 2.5:Team 配置绑定 —— MaxConcurrent / DefaultTimeout / DefaultReplyTimeout。
+            //   命名 agent 不在此重复(统一在 Workflow:Agents,plan §2.5)。
+            configRoot.GetSection("Team").Bind(appConfig.Team);
             // 开发/调试开关 -- 默认 false(生产安全),用户可在 appsettings.json
             //   的 "Debug" 段打开,或者通过 $env:DEBUG__INCLUDE_DETAILED_ERRORS=true
             //   (ConfigurationBuilder 自动把 env var 双下划线转嵌套 section)
