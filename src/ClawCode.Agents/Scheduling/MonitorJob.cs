@@ -25,7 +25,7 @@ public sealed class MonitorJob : IDisposable
     public DateTimeOffset CreatedAt { get; }
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
-    public string Status { get; set; } = "pending";  // pending / running / matched / timeout / exited / cancelled / failed
+    public string Status { get; set; } = MonitorJobStatus.Pending;
     public int? ExitCode { get; set; }
     public bool MatchFound { get; set; }
     public int CharCount { get; private set; }
@@ -37,6 +37,12 @@ public sealed class MonitorJob : IDisposable
 
     private readonly StringBuilder _buffer = new();
     private readonly object _lock = new();
+
+    /// <summary>
+    /// 暴露给外部(Registry / Tool)用于同步访问 mutable 字段(Status / ExitCode / CompletedAt 等)。
+    /// 内部 Append/GetSnapshot 已经在用 _lock。
+    /// </summary>
+    public object Lock => _lock;
 
     public MonitorJob(
         string id,

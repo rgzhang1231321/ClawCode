@@ -15,8 +15,14 @@ public sealed class CronJob
     public DateTimeOffset? LastFiredAt { get; set; }
     public DateTimeOffset NextFireAt { get; set; }
     public int FireCount { get; set; }
-    public string Status { get; set; } = "scheduled";  // scheduled / disabled / expired
+    public string Status { get; set; } = CronJobStatus.Scheduled;
     public CronExpression Expression { get; }
+
+    /// <summary>
+    /// 线程间同步访问 mutable 字段(Status / NextFireAt / LastFiredAt / FireCount)用。
+    /// 参照 SubagentTaskEntry.Lock 模式。
+    /// </summary>
+    public object Lock { get; } = new();
 
     public CronJob(
         string id,

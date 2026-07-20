@@ -11,7 +11,13 @@ public sealed class WakeupJob
     public DateTimeOffset FireAt { get; }
     public DateTimeOffset CreatedAt { get; }
     public DateTimeOffset? FiredAt { get; set; }
-    public string Status { get; set; } = "scheduled";  // scheduled / fired / cancelled
+    public string Status { get; set; } = WakeupJobStatus.Scheduled;
+
+    /// <summary>
+    /// 线程间同步访问 mutable 字段(Status / FiredAt)用。
+    /// 参照 SubagentTaskEntry.Lock 模式。
+    /// </summary>
+    public object Lock { get; } = new();
 
     public WakeupJob(string id, string prompt, string description, DateTimeOffset fireAt, DateTimeOffset createdAt)
     {

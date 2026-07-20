@@ -1,0 +1,465 @@
+using System.Collections.Concurrent;
+using ClawCode.Core.Interfaces;
+using ClawCode.Core.Observability;
+
+namespace ClawCode.Agents.Scheduling;
+
+/// <summary>
+/// 调度子系统中心注册表:持有 cron jobs / wakeups / monitors 三类任务。
+/// 由单 PeriodicTimer loop 每秒 tick 检查并触发到期项。
+/// IAsyncDisposable:BuiltHost.DisposeAsync 负责释放,关闭时取消所有 monitor 子进程 + 持久化 cron 表。
+/// </summary>
+public sealed class SchedulingRegistry : IAsyncDisposable
+{
+    private readonly SchedulingConfig _config;
+    private readonly IAgentInjector _injector;
+    private readonly IFrameworkTrace? _trace;
+    private readonly CronPersistenceStore? _persistence;
+
+    private readonly ConcurrentDictionary<string, CronJob> _cronJobs = new();
+    private readonly ConcurrentDictionary<string, WakeupJob> _wakeups = new();
+    private readonly ConcurrentDictionary<string, MonitorJob> _monitors = new();
+
+    private readonly PeriodicTimer _tickTimer;
+    private readonly CancellationTokenSource _loopCts = new();
+    private Task? _loopTask;
+    private bool _disposed;
+
+    public SchedulingRegistry(
+        SchedulingConfig config,
+        IAgentInjector? injector = null,
+        IFrameworkTrace? trace = null,
+        CronPersistenceStore? persistence = null)
+    {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+        _injector = injector ?? NullAgentInjector.Instance;
+        _trace = trace;
+        _persistence = persistence;
+        _tickTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+    }
+
+    public int CronCount => _cronJobs.Count;
+    public int WakeupCount => _wakeups.Count;
+    public int MonitorCount => _monitors.Count;
+
+    // ==================== Cron ====================
+
+    /// <summary>
+    /// 添加 cron job。返回 (id, nextFireAt) 或 null(error 不为空)。
+    /// 同步分配 id + 计算 NextFireAt + 同步持久化(避免 race)。
+    /// </summary>
+    public bool TryAddCron(
+        string cron,
+        string description,
+        string prompt,
+        string timezone,
+        bool oneShot,
+        out string? id,
+        out DateTimeOffset? nextFireAt,
+        out string? error)
+    {
+        id = null;
+        nextFireAt = null;
+        error = null;
+
+        if (_cronJobs.Count >= _config.MaxJobs)
+        {
+            error = $"MaxJobs ({_config.MaxJobs}) reached";
+            return false;
+        }
+
+        if (!CronExpression.TryParse(cron, out var expr, out var parseErr))
+        {
+            error = parseErr;
+            return false;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var next = expr!.GetNextOccurrence(now);
+        var newId = GenerateId("cron");
+        var job = new CronJob(newId, expr, cron, description, prompt, timezone, oneShot, now, next);
+
+        if (!_cronJobs.TryAdd(newId, job))
+        {
+            error = "id conflict";
+            return false;
+        }
+
+        id = newId;
+        nextFireAt = next;
+
+        // 异步持久化(fire-and-forget)
+        _ = _persistence?.SaveAsync(_cronJobs.Values);
+        return true;
+    }
+
+    public bool TryRemoveCron(string id, out string? error)
+    {
+        if (!_cronJobs.TryRemove(id, out _))
+        {
+            error = $"Unknown cron id: {id}";
+            return false;
+        }
+        error = null;
+        _ = _persistence?.SaveAsync(_cronJobs.Values);
+        return true;
+    }
+
+    public bool TryGetCron(string id, out CronInfo? info)
+    {
+        if (!_cronJobs.TryGetValue(id, out var job))
+        {
+            info = null;
+            return false;
+        }
+        info = SnapshotCron(job);
+        return true;
+    }
+
+    public IReadOnlyList<CronInfo> ListCrons(string? filter = null)
+    {
+        var list = new List<CronInfo>();
+        foreach (var job in _cronJobs.Values)
+        {
+            // filter: "active" (default) = scheduled only; "all" = any status
+            var info = SnapshotCron(job);
+            if (filter == "active" && info.Status != CronJobStatus.Scheduled)
+                continue;
+            list.Add(info);
+        }
+        // 排序:NextFireAt asc
+        list.Sort((a, b) => a.NextFireAt.CompareTo(b.NextFireAt));
+        return list;
+    }
+
+    private static CronInfo SnapshotCron(CronJob job)
+    {
+        lock (job.Lock)
+        {
+            return new CronInfo(
+                Id: job.Id,
+                Cron: job.Cron,
+                Description: job.Description,
+                Prompt: job.Prompt,
+                Timezone: job.Timezone,
+                OneShot: job.OneShot,
+                CreatedAt: job.CreatedAt,
+                LastFiredAt: job.LastFiredAt,
+                NextFireAt: job.NextFireAt,
+                FireCount: job.FireCount,
+                Status: job.Status);
+        }
+    }
+
+    // ==================== Wakeup ====================
+
+    public bool TryAddWakeup(
+        DateTimeOffset fireAt,
+        string prompt,
+        string description,
+        out string? id,
+        out string? error)
+    {
+        id = null;
+        error = null;
+
+        var now = DateTimeOffset.UtcNow;
+        var leadMs = (fireAt - now).TotalMilliseconds;
+        if (leadMs < 0)
+        {
+            error = "FireAt must be in the future";
+            return false;
+        }
+        if (leadMs > _config.MaxWakeupLeadTimeMs)
+        {
+            error = $"FireAt exceeds MaxWakeupLeadTimeMs ({_config.MaxWakeupLeadTimeMs}ms)";
+            return false;
+        }
+
+        if (_wakeups.Count + _cronJobs.Count >= _config.MaxJobs)
+        {
+            error = $"MaxJobs ({_config.MaxJobs}) reached";
+            return false;
+        }
+
+        var newId = GenerateId("wakeup");
+        var job = new WakeupJob(newId, prompt, description, fireAt, now);
+        if (!_wakeups.TryAdd(newId, job))
+        {
+            error = "id conflict";
+            return false;
+        }
+        id = newId;
+        return true;
+    }
+
+    public bool TryRemoveWakeup(string id, out string? error)
+    {
+        if (!_wakeups.TryRemove(id, out _))
+        {
+            error = $"Unknown wakeup id: {id}";
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
+    public IReadOnlyList<WakeupInfo> ListWakeups()
+    {
+        var list = new List<WakeupInfo>();
+        foreach (var job in _wakeups.Values)
+        {
+            lock (job.Lock)
+            {
+                list.Add(new WakeupInfo(
+                    Id: job.Id,
+                    Prompt: job.Prompt,
+                    Description: job.Description,
+                    FireAt: job.FireAt,
+                    CreatedAt: job.CreatedAt,
+                    FiredAt: job.FiredAt,
+                    Status: job.Status));
+            }
+        }
+        list.Sort((a, b) => a.FireAt.CompareTo(b.FireAt));
+        return list;
+    }
+
+    // ==================== Monitor ====================
+
+    /// <summary>
+    /// 注册一个 monitor job(由 tool 创建并运行)。Registry 只持有引用 + 5min 后清理已完成项。
+    /// </summary>
+    public void AddMonitor(MonitorJob job)
+    {
+        _monitors[job.Id] = job;
+    }
+
+    public MonitorJob? GetMonitor(string id)
+    {
+        return _monitors.TryGetValue(id, out var job) ? job : null;
+    }
+
+    public bool TryRemoveMonitor(string id, out string? error)
+    {
+        if (!_monitors.TryRemove(id, out var job))
+        {
+            error = $"Unknown monitor id: {id}";
+            return false;
+        }
+        error = null;
+        // 先 Cancel 让 RunTask 收到 OperationCanceledException,再 Dispose 释放 Cts
+        // 顺序参照 SubagentTaskRegistry.DisposeAllAsync
+        try { job.Cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { job.Dispose(); } catch (ObjectDisposedException) { }
+        return true;
+    }
+
+    public IReadOnlyList<MonitorInfo> ListMonitors()
+    {
+        var list = new List<MonitorInfo>();
+        foreach (var job in _monitors.Values)
+        {
+            list.Add(SnapshotMonitor(job));
+        }
+        list.Sort((a, b) => b.CreatedAt.CompareTo(a.CreatedAt));  // desc
+        return list;
+    }
+
+    private static MonitorInfo SnapshotMonitor(MonitorJob job)
+    {
+        lock (job.Lock)
+        {
+            return new MonitorInfo(
+                Id: job.Id,
+                Command: job.Command,
+                Pattern: job.Pattern,
+                DurationMs: job.DurationMs,
+                WorkingDirectory: job.WorkingDirectory,
+                Background: job.Background,
+                CreatedAt: job.CreatedAt,
+                StartedAt: job.StartedAt,
+                CompletedAt: job.CompletedAt,
+                Status: job.Status,
+                ExitCode: job.ExitCode,
+                MatchFound: job.MatchFound,
+                CharCount: job.CharCount,    // 直接读字段(已在 lock 内,不需要 GetCharCount)
+                Overflowed: job.Overflowed);
+        }
+    }
+
+    // ==================== Lifecycle ====================
+
+    public async Task LoadAsync(CancellationToken ct = default)
+    {
+        if (_persistence is null) return;
+        var jobs = await _persistence.LoadAsync(ct).ConfigureAwait(false);
+        foreach (var job in jobs)
+        {
+            _cronJobs[job.Id] = job;
+        }
+    }
+
+    /// <summary>
+    /// 启动后台 tick loop。单 PeriodicTimer 驱动 cron/wakeup/monitor 三种检查。
+    /// </summary>
+    public void Start()
+    {
+        if (_loopTask is not null) return;
+        _loopTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (await _tickTimer.WaitForNextTickAsync(_loopCts.Token).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        await TickAsync(_loopCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (_loopCts.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        // 单次 tick 失败不能挂 loop
+                        Console.Error.WriteLine($"[Scheduling] tick error: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (_loopCts.IsCancellationRequested)
+            {
+                // 正常退出
+            }
+            catch (ObjectDisposedException)
+            {
+                // timer 或 cts 在 shutdown 时被 dispose,正常退出
+            }
+        }, _loopCts.Token);
+    }
+
+    private async Task TickAsync(CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        // 1) 处理 wakeup(优先,简单,one-shot)
+        foreach (var wakeup in _wakeups.Values.ToList())
+        {
+            bool shouldFire = false;
+            lock (wakeup.Lock)
+            {
+                if (wakeup.Status == WakeupJobStatus.Scheduled && wakeup.FireAt <= now)
+                {
+                    wakeup.Status = WakeupJobStatus.Fired;
+                    wakeup.FiredAt = now;
+                    shouldFire = true;
+                }
+            }
+            if (shouldFire)
+            {
+                await _injector.InjectAsync(wakeup.Prompt, "wakeup", wakeup.Id, ct).ConfigureAwait(false);
+                _wakeups.TryRemove(wakeup.Id, out _);  // one-shot,fire 后删除
+            }
+        }
+
+        // 2) 处理 cron
+        foreach (var cron in _cronJobs.Values.ToList())
+        {
+            bool shouldFire = false;
+            lock (cron.Lock)
+            {
+                if (cron.Status != CronJobStatus.Scheduled) continue;
+                if (cron.NextFireAt > now) continue;
+
+                cron.LastFiredAt = now;
+                cron.FireCount++;
+                shouldFire = true;
+
+                if (cron.OneShot)
+                {
+                    cron.Status = CronJobStatus.Expired;
+                }
+                else
+                {
+                    cron.NextFireAt = cron.Expression.GetNextOccurrence(now);
+                }
+            }
+            if (shouldFire)
+            {
+                await _injector.InjectAsync(cron.Prompt, "cron", cron.Id, ct).ConfigureAwait(false);
+                // 持久化更新后的状态
+                _ = _persistence?.SaveAsync(_cronJobs.Values);
+            }
+        }
+
+        // 3) 清理已完成的 monitor(>5min)
+        foreach (var mon in _monitors.Values.ToList())
+        {
+            DateTimeOffset? completedAt = null;
+            lock (mon.Lock)
+            {
+                if (mon.CompletedAt is not null) completedAt = mon.CompletedAt;
+            }
+            if (completedAt is not null && now - completedAt.Value > TimeSpan.FromMinutes(5))
+            {
+                if (_monitors.TryRemove(mon.Id, out _))
+                {
+                    try { mon.Dispose(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        // 1) 取消 loop
+        try { _loopCts.Cancel(); } catch (ObjectDisposedException) { }
+        _tickTimer.Dispose();
+
+        // 2) 等 loop 退出
+        if (_loopTask is not null)
+        {
+            try { await _loopTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[Scheduling] loop exit error: {ex.Message}");
+            }
+        }
+        _loopCts.Dispose();
+
+        // 3) 取消并释放所有 monitor
+        foreach (var mon in _monitors.Values)
+        {
+            try { mon.Cts.Cancel(); } catch (ObjectDisposedException) { }
+            try { mon.Dispose(); } catch (ObjectDisposedException) { }
+        }
+
+        // 4) 持久化 cron(可能含 status 变化)并释放 store
+        if (_persistence is not null)
+        {
+            await _persistence.SaveAsync(_cronJobs.Values).ConfigureAwait(false);
+            _persistence.Dispose();
+        }
+    }
+
+    // ==================== Helpers ====================
+
+    private static readonly char[] s_base36 = "0123456789abcdefghijklmnopqrstuvwxyz".ToCharArray();
+    private static readonly Random s_rng = new();
+    private static readonly object s_rngLock = new();
+
+    private static string GenerateId(string prefix)
+    {
+        char[] chars = new char[6];
+        lock (s_rngLock)
+        {
+            for (int i = 0; i < 6; i++)
+                chars[i] = s_base36[s_rng.Next(36)];
+        }
+        return $"{prefix}-{new string(chars)}";
+    }
+}
