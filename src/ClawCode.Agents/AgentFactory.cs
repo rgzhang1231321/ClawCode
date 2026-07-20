@@ -291,7 +291,7 @@ namespace ClawCode.Agents
 
         private static readonly HashSet<string> s_approvalRequiredToolNames = new(StringComparer.Ordinal)
         {
-            "Bash", "PowerShell", "RunScript", "Write", "Edit",
+            "Bash", "PowerShell", "RunScript", "Write", "Edit", "NotebookEdit",
         };
 
         // Phase Z:把可执行命令的工具(Bash / PowerShell / Write / Edit / RunScript)包成 ApprovalRequiredAIFunction
@@ -302,7 +302,7 @@ namespace ClawCode.Agents
         {
             var requiresApproval = new HashSet<string>(StringComparer.Ordinal)
             {
-                "Bash", "PowerShell", "RunScript", "Write", "Edit",
+                "Bash", "PowerShell", "RunScript", "Write", "Edit", "NotebookEdit",
             };
             foreach (var tool in source)
             {
@@ -348,6 +348,7 @@ namespace ClawCode.Agents
             {
                 "Bash" or "PowerShell" or "RunScript" => "command",
                 "Write" or "Edit" => "path",
+                "NotebookEdit" => "notebook_path",
                 _ => null,
             };
             if (argKey is null)

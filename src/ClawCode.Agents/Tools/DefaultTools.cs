@@ -151,6 +151,25 @@ namespace ClawCode.Agents.Tools
         }
 
         /// <summary>
+        /// NotebookEdit 工具(Phase X+:对齐 Claude Code NotebookEdit)
+        ///   6 参数对齐 WriteFileTool/EditFileTool,工厂返回单 tool
+        ///   name 显式 "NotebookEdit" —— 让 policy rule 字符串("NotebookEdit(/path/**)")能命中
+        ///   调用方需在 AgentHost 层做"工作区根目录有 .ipynb 才挂"的条件判断(本工厂不做)
+        /// </summary>
+        public static AIFunction CreateNotebookEditTool(
+            string? workspaceRoot = null,
+            IFrameworkApprovalCallback? approval = null,
+            bool strictMode = false,
+            ICommandPermissionPolicy? permissions = null,
+            SensitivePathMatcher? sensitivePaths = null,
+            PlanModeState? planMode = null)
+        {
+            return AIFunctionFactory.Create(
+                new NotebookEditTool(workspaceRoot, approval, strictMode, permissions, sensitivePaths, planMode).NotebookEditAsync,
+                name: "NotebookEdit");
+        }
+
+        /// <summary>
         /// 只读工具集(Phase 18 Subagent 用)—— 显式只列 ReadFileTool / GlobTool / GrepTool / ExploreTool。
         /// 严格白名单,绝不包含 WriteFile/EditFile/Bash/PowerShell/RunScript。
         ///
