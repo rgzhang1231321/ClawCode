@@ -1,4 +1,5 @@
-﻿using ClawCode.Core.Observability;
+﻿using ClawCode.Agents.Scheduling;
+using ClawCode.Core.Observability;
 using ClawCode.Core.PlanMode;
 using ClawCode.Core.Security;
 using Microsoft.Extensions.AI;
@@ -81,6 +82,43 @@ namespace ClawCode.Agents.Tools
             }
 
             return tools.ToArray();
+        }
+
+        /// <summary>
+        /// Phase 5:调度子系统工具集 —— 5 个调度类工具(CronCreate / CronDelete / CronList /
+        ///   ScheduleWakeup / Monitor),共享同一份 <see cref="SchedulingRegistry"/>。
+        /// 所有工具都委托 registry 完成 add/remove/list;权限检查在工具内部用 permissions.Evaluate
+        ///   拦截(跟 BashTool / WriteTool 同款),与 AgentFactory.WrapApprovalRequiredTools
+        ///   是双层冗余 —— ToolApprovalAgent 拦一遍,工具构造器再拦一遍。
+        ///
+        /// 顺序刻意: CronCreate / CronDelete / CronList 在前(cron 管理层),
+        ///   ScheduleWakeup 居中(one-shot 任务),Monitor 在后(长跑命令,可能挂几分钟)。
+        /// 顺序不影响 LLM 选择,只影响 AIFunctionFactory 内部 name 解析和 trace 日志的可读性。
+        ///
+        /// 注册策略(参照 <see cref="CreateShellToolSet"/>):
+        ///   - registry 必填,负责持有 cron/wakeup/monitor 任务表
+        ///   - config 必填(Monitor 需要 SchedulingConfig.DefaultMonitorTimeoutMs / MaxMonitorDurationMs)
+        ///   - permissions 可空 —— null 时跳过工具内部 policy hook,完全依赖 ToolApprovalAgent 拦截
+        ///
+        /// Phase 5 复用 shellPolicy(<see cref="ToolsConfig.Allow"/> / <see cref="ToolsConfig.Deny"/>),
+        ///   Phase 7+ 可拆成独立的 <c>Scheduling.Allow / Scheduling.Deny</c> policy。
+        /// </summary>
+        public static AIFunction[] CreateSchedulingToolSet(
+            SchedulingRegistry registry,
+            SchedulingConfig config,
+            ICommandPermissionPolicy? permissions = null)
+        {
+            if (registry is null) throw new ArgumentNullException(nameof(registry));
+            if (config is null) throw new ArgumentNullException(nameof(config));
+
+            return new AIFunction[]
+            {
+                CronCreateTool.Create(registry, permissions),
+                CronDeleteTool.Create(registry),
+                CronListTool.Create(registry),
+                ScheduleWakeupTool.Create(registry, permissions),
+                MonitorTool.Create(registry, config, permissions),
+            };
         }
 
         /// <summary>

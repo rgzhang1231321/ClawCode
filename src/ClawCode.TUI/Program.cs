@@ -103,6 +103,10 @@ namespace ClawCode.TUI
 
             // ============== 3. TUI 专属运行期装配(TracePanel + ChatDisplay + ChatLoop)==============
             // TracePanel 默认 Enabled=false -- 流式期间不打印,跟 LLM 输出不交错
+            //   Phase 5+:调度子系统(SchedulingRegistry)已在 BuiltHost 内挂载,fire 触发会被
+            //   NullAgentInjector 吞掉 —— Phase 6 才接入 TuiAgentInjector 把 prompt enqueue 进
+            //   ChatLoop 输入队列,真正把 cron/wakeup fire 路径打通。当前 ChatLoop 构造不感知
+            //   schedulingRegistry,本阶段不传。
             var tracePanel = new TracePanel();
             var display = new ChatDisplay();
             var chatLoop = new ChatLoop(

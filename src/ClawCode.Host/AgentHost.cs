@@ -2,6 +2,7 @@ using ClawCode.Agents;
 using ClawCode.Agents.Extensions;
 using ClawCode.Agents.Memory;
 using ClawCode.Agents.Orchestration;
+using ClawCode.Agents.Scheduling;
 using ClawCode.Agents.Skills;
 using ClawCode.Agents.Subagent;
 using ClawCode.Agents.Team;
@@ -102,18 +103,43 @@ namespace ClawCode.Host
         WelcomeInfo Welcome,
         ToolsConfig ToolsConfig,
         WorkspaceAccessSession WorkspaceAccess,
-        SubagentTaskRegistry SubagentTaskRegistry
+        SubagentTaskRegistry SubagentTaskRegistry,
+        // Phase 5:调度子系统注册表。SchedulingConfig.Enabled=false 时整个调度子系统不挂,
+        //   此处传 null(对应 BuildAsync 内的"跳过装配"分支)。
+        //   BuiltHost.DisposeAsync 对 null 短路 —— null 表示整个调度子系统没启用。
+        //   Phase 6 接入 TuiAgentInjector / IpcAgentInjector 时仍走非空路径。
+        SchedulingRegistry? SchedulingRegistry = null
     ) : IAsyncDisposable
     {
         /// <summary>
-        /// 按原 Program.cs:357-368 的顺序清理:
-        ///   1) 子 agent registry(取消所有还在跑的后台 subagent,等 5s 让它们清理)
-        ///   2) MCP session(关 stdio 子进程)
-        ///   3) HTTP client(释放 socket)
+        /// 按原 Program.cs:357-368 的顺序清理,Phase 5 起扩展:
+        ///   1) SchedulingRegistry(取消所有 cron/wakeup tick + 关闭 monitor 子进程 + 持久化 cron 表)
+        ///   2) 子 agent registry(取消所有还在跑的后台 subagent,等 5s 让它们清理)
+        ///   3) MCP session(关 stdio 子进程)
+        ///   4) HTTP client(释放 socket)
+        ///
+        /// 顺序理由:
+        ///   - 调度先于 subagent:SchedulingRegistry.TickAsync 每秒唤醒,可能触发 Monitor
+        ///     子进程;subagent 也可能跑长时间命令。先停调度再清 subagent,避免两边同时
+        ///     抢资源、留下孤儿 monitor 子进程。
+        ///   - MCP 仍是最后杀:stdio 子进程跟 chat agent 强耦合,放在最后避免依赖它的
+        ///     trace pump / approval 流先被切断(同 Phase 18.x 现状)。
+        ///
         /// chatLoop.DisposeAsync 由宿主负责(在 host.DisposeAsync 之前),因为 chatLoop 是宿主侧构造的。
         /// </summary>
         public async ValueTask DisposeAsync()
         {
+            if (SchedulingRegistry is not null)
+            {
+                try
+                {
+                    await SchedulingRegistry.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[BuiltHost] SchedulingRegistry dispose error: {ex.Message}");
+                }
+            }
             await SubagentTaskRegistry.DisposeAllAsync().ConfigureAwait(false);
             await McpSession.DisposeAsync().ConfigureAwait(false);
             WebHttp.Dispose();
@@ -287,6 +313,60 @@ namespace ClawCode.Host
             allTools.Add(SubagentListTool.Create(subagentTaskRegistry));
             allTools.Add(SubagentStopTool.Create(subagentTaskRegistry));
 
+            // Phase 5:调度子系统装配 —— 紧跟 Subagent 工具注册段,放在 TodoWrite/PlanMode 工具之前。
+            //   顺序:Subagent → Scheduling → Workflow/Team → TodoWrite/Plan → MCP → Skills → Memory。
+            //   跟 Subagent 同款插入到主流 —— ScheduleWakeup/CronCreate 跟 SubagentLaunch 同属
+            //   "后台长跑任务"语义,LLM 选择时按 description 自决,不依赖插入顺序。
+            //
+            // 装配流程:
+            //   1) SchedulingConfig.Enabled=false → 整个调度子系统不挂(BuiltHost.SchedulingRegistry=null)
+            //   2) Enabled=true → 构造 CronPersistenceStore(可选)+ SchedulingRegistry + Start() + 工具注册
+            //   3) Phase 5 阶段 injector 用 NullAgentInjector —— Phase 6 才接 TuiAgentInjector / IpcAgentInjector
+            //
+            // 权限策略(Phase 5):复用 shellPolicy(ToolsConfig.Allow / ToolsConfig.Deny)。
+            //   ScheduleWakeupTool / MonitorTool / CronCreateTool 内部用 _permissions 引用 Tools.Allow/Deny
+            //   (同一 ConfigurablePermissionPolicy 实例),跟 Phase 4 决策对齐:
+            //   "调度子集也走 Tools.Allow/Deny 路径"。Phase 7+ 可拆成独立的 Scheduling.Allow/Deny policy。
+            SchedulingRegistry? schedulingRegistry = null;
+            var schedulingConfig = appConfig.Scheduling;
+            if (schedulingConfig.Enabled)
+            {
+                // 持久化文件路径解析:留空 → 默认 ~/.clawcode/cron-jobs.json
+                var cronPersistPath = string.IsNullOrWhiteSpace(schedulingConfig.CronPersistFile)
+                    ? Path.Combine(configDir, "cron-jobs.json")
+                    : schedulingConfig.CronPersistFile;
+                CronPersistenceStore? cronPersistence = schedulingConfig.PersistJobs
+                    ? new CronPersistenceStore(cronPersistPath)
+                    : null;
+
+                // Phase 5 阶段用 NullAgentInjector —— fire-and-forget 兜底,不真正注入到 ChatLoop。
+                //   Phase 6 才替换为 TuiAgentInjector(TUI) / IpcAgentInjector(IPC),把 prompt
+                //   enqueue 到 ChatLoop 输入队列 / 经 IpcProtocolWriter 发 wakeup_event chunk。
+                schedulingRegistry = new SchedulingRegistry(
+                    config: schedulingConfig,
+                    injector: null,            // 内部 default 到 NullAgentInjector.Instance
+                    trace: trace,
+                    persistence: cronPersistence);
+
+                try
+                {
+                    await schedulingRegistry.LoadAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // 加载失败不阻断启动 —— trace 告警 + 空 registry 继续跑
+                    Console.Error.WriteLine($"[Scheduling] 持久化加载失败,降级到空 registry: {ex.Message}");
+                }
+                schedulingRegistry.Start();
+
+                // 注册 5 个调度工具(CronCreate / CronDelete / CronList / ScheduleWakeup / Monitor)
+                //   复用 shellPolicy —— 跟 Subagent 同款装配策略
+                allTools.AddRange(DefaultTools.CreateSchedulingToolSet(
+                    registry: schedulingRegistry,
+                    config: schedulingConfig,
+                    permissions: shellPolicy));
+            }
+
             // Phase 1.3:Workflow 工具(Orchestrate)—— 装配命名 agent 字典 + MafOrchestrator。
             //   命名 agent 配置从 appsettings.json 的 Workflow:Agents[] 读,
             //   每条 NamedWorkflowAgent 展开成一个 ChatClientAgent(走同一 factory + tool whitelist),
@@ -430,7 +510,8 @@ namespace ClawCode.Host
                 Welcome: welcome,
                 ToolsConfig: appConfig.Tools,
                 WorkspaceAccess: workspaceAccess,
-                SubagentTaskRegistry: subagentTaskRegistry
+                SubagentTaskRegistry: subagentTaskRegistry,
+                SchedulingRegistry: schedulingRegistry
             );
         }
 
