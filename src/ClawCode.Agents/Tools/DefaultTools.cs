@@ -100,8 +100,8 @@ namespace ClawCode.Agents.Tools
         ///   - config 必填(Monitor 需要 SchedulingConfig.DefaultMonitorTimeoutMs / MaxMonitorDurationMs)
         ///   - permissions 可空 —— null 时跳过工具内部 policy hook,完全依赖 ToolApprovalAgent 拦截
         ///
-        /// Phase 5 复用 shellPolicy(<see cref="ToolsConfig.Allow"/> / <see cref="ToolsConfig.Deny"/>),
-        ///   Phase 7+ 可拆成独立的 <c>Scheduling.Allow / Scheduling.Deny</c> policy。
+        /// Phase 7 起:调度子系统使用独立的 Scheduling.Allow / Scheduling.Deny policy(由 AgentHost.BuildAsync 构造并传入),
+        ///   不再复用 Tools.Allow / Tools.Deny。
         /// </summary>
         public static AIFunction[] CreateSchedulingToolSet(
             SchedulingRegistry registry,

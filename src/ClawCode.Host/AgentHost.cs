@@ -323,10 +323,11 @@ namespace ClawCode.Host
             //   2) Enabled=true → 构造 CronPersistenceStore(可选)+ SchedulingRegistry + Start() + 工具注册
             //   3) Phase 5 阶段 injector 用 NullAgentInjector —— Phase 6 才接 TuiAgentInjector / IpcAgentInjector
             //
-            // 权限策略(Phase 5):复用 shellPolicy(ToolsConfig.Allow / ToolsConfig.Deny)。
-            //   ScheduleWakeupTool / MonitorTool / CronCreateTool 内部用 _permissions 引用 Tools.Allow/Deny
-            //   (同一 ConfigurablePermissionPolicy 实例),跟 Phase 4 决策对齐:
-            //   "调度子集也走 Tools.Allow/Deny 路径"。Phase 7+ 可拆成独立的 Scheduling.Allow/Deny policy。
+            // 权限策略(Phase 7):调度子系统使用独立的 ConfigurablePermissionPolicy,从
+            //   appConfig.Scheduling.Allow / appConfig.Scheduling.Deny 构造。
+            //   不再复用 shellPolicy(Tools.Allow/Deny) —— 用户可以独立配置 cron/wakeup/monitor
+            //   规则,不会跟 shell/file 规则串台。workspaceRoot / strictMode 跟 shellPolicy 共用
+            //   同一份(行为跟 Tools 策略对齐:同样的工作区约束)。
             SchedulingRegistry? schedulingRegistry = null;
             var schedulingConfig = appConfig.Scheduling;
             if (schedulingConfig.Enabled)
@@ -359,12 +360,22 @@ namespace ClawCode.Host
                 }
                 schedulingRegistry.Start();
 
+                // Phase 7:调度子系统独立权限策略 —— 不再复用 shellPolicy(Tools.Allow/Deny),
+                //   用户可以在 Scheduling.Allow/Deny 里只配 cron/wakeup/monitor 规则,不会影响 shell 工具,
+                //   反过来 Tools.Allow/Deny 里写 "Bash(rm *)" 也不会误伤 Monitor。
+                //   workspaceRoot / strictMode 跟 shellPolicy 共用同一份(行为跟 Tools 策略对齐:同样的工作区约束)。
+                var schedulingPolicy = new ConfigurablePermissionPolicy(
+                    allowRules: schedulingConfig.Allow,
+                    denyRules: schedulingConfig.Deny,
+                    workspaceRoot: appConfig.Workspace.Root,
+                    strictMode: appConfig.Workspace.StrictMode);
+
                 // 注册 5 个调度工具(CronCreate / CronDelete / CronList / ScheduleWakeup / Monitor)
-                //   复用 shellPolicy —— 跟 Subagent 同款装配策略
+                //   Phase 7 起:传入独立的 schedulingPolicy(从 Scheduling.Allow/Deny 构造),不再复用 shellPolicy。
                 allTools.AddRange(DefaultTools.CreateSchedulingToolSet(
                     registry: schedulingRegistry,
                     config: schedulingConfig,
-                    permissions: shellPolicy));
+                    permissions: schedulingPolicy));
             }
 
             // Phase 1.3:Workflow 工具(Orchestrate)—— 装配命名 agent 字典 + MafOrchestrator。
