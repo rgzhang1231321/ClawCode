@@ -229,15 +229,52 @@ public sealed class SchedulingRegistry : IAsyncDisposable
 
     /// <summary>
     /// 注册一个 monitor job(由 tool 创建并运行)。Registry 只持有引用 + 5min 后清理已完成项。
+    /// 使用原子 TryAdd 避免静默覆盖同 id 的旧 job(调用方在 id 冲突时应重试生成新 id)。
     /// </summary>
-    public void AddMonitor(MonitorJob job)
+    /// <returns>成功注册返回 true;若 id 已存在返回 false(不覆盖旧 job)。</returns>
+    public bool AddMonitor(MonitorJob job)
     {
-        _monitors[job.Id] = job;
+        return _monitors.TryAdd(job.Id, job);
     }
 
     public MonitorJob? GetMonitor(string id)
     {
         return _monitors.TryGetValue(id, out var job) ? job : null;
+    }
+
+    /// <summary>
+    /// 公开查询接口(供 Monitor 工具 background 轮询):拍一份 info + 当前 output 快照。
+    /// runTaskCompleted 给出 RunProcessAsync 是否已经走到终态(给 LLM 一个明确的"无需再 poll"信号)。
+    /// </summary>
+    /// <returns>id 不存在时 info=null(同 SubagentTaskRegistry.TryGet 语义)。</returns>
+    internal bool TryGetMonitorSnapshot(
+        string id,
+        out MonitorInfo? info,
+        out string output,
+        out bool runTaskCompleted)
+    {
+        info = null;
+        output = string.Empty;
+        runTaskCompleted = false;
+        if (!_monitors.TryGetValue(id, out var job) || job is null)
+        {
+            return false;
+        }
+        info = SnapshotMonitor(job);
+        // 单独读 output 缓冲:不持 lock(MonitorJob.GetSnapshot 内部 lock)
+        output = job.GetSnapshot();
+        runTaskCompleted = job.RunTask?.IsCompleted ?? false;
+        return true;
+    }
+
+    /// <summary>
+    /// 把 monitor job 标记为"调用方已取消"。仅用于 Monitor 工具 background 路径上
+    /// 用户主动 Cancel —— 触发 RunProcessAsync 的内部 cancel,自然到期判定走 RunProcessAsync 自身逻辑。
+    /// </summary>
+    internal void CancelMonitor(string id)
+    {
+        if (!_monitors.TryGetValue(id, out var job) || job is null) return;
+        try { job.Cts.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     public bool TryRemoveMonitor(string id, out string? error)
