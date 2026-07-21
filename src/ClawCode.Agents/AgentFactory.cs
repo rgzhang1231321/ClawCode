@@ -275,7 +275,13 @@ namespace ClawCode.Agents
             return new ClawCode(finalAgent, agentConfig, _trace, _approvalCallback, summarization, BuildCompactionStrategy(summarization, maxTokens), _permissions, todoStore: _todoStore);
         }
 
-        // Phase Z:判断工具集里有没有"需要审批的工具"(Bash/PowerShell/RunScript/Write/Edit)
+        // Phase Z:判断工具集里有没有"需要审批的工具"(Bash/PowerShell/RunScript/Write/Edit/NotebookEdit + 调度类 CronCreate/Monitor/ScheduleWakeup)
+        //   Phase 4 增项:把"会修改外部状态"的调度类工具也纳入审批白名单 —— CronCreate 落本地调度任务持久化,
+        //   Monitor 启动长驻后台进程(等同于后台 bash),ScheduleWakeup 写入 wakeup 时间表。CronDelete/CronList 不进
+        //   (前者删本地状态,后者只读)—— 参照 SubagentStop 不进白名单的同款决策。
+        //   注意:Monitor 工具本身会被 HasApprovalRequiredTools 纳入,但其内部 "mon-xxxxxx" 轮询路径(polling branch)
+        //   在 ToolApprovalAgent 这一层就会被本类的 EvaluateForTool fast-path 放行(见 IsLikelyMonitorPollId 分支),
+        //   不会把 "mon-XXXXXX" 当成 shell command 抽出来走 policy —— 也不会弹审批请求。
         //   有任何一个才挂 ToolApprovalAgent —— 没有的话(纯只读 subagent)挂了也是空跑
         private static bool HasApprovalRequiredTools(IReadOnlyList<AIFunction> tools)
         {
@@ -292,17 +298,23 @@ namespace ClawCode.Agents
         private static readonly HashSet<string> s_approvalRequiredToolNames = new(StringComparer.Ordinal)
         {
             "Bash", "PowerShell", "RunScript", "Write", "Edit", "NotebookEdit",
+            // Phase 4:调度类工具(会修改外部状态)
+            "CronCreate", "Monitor", "ScheduleWakeup",
         };
 
-        // Phase Z:把可执行命令的工具(Bash / PowerShell / Write / Edit / RunScript)包成 ApprovalRequiredAIFunction
+        // Phase Z:把可执行命令的工具(Bash / PowerShell / Write / Edit / RunScript / NotebookEdit + 调度类)包成 ApprovalRequiredAIFunction
         //   只包"会修改外部状态"的工具 —— Read/Glob/Grep/Explore/AskUserQuestion/PushNotification/Web*
         //   是只读 / 用户交互,默认不审批(用户可以在 ToolApprovalAgent 的 AutoApprovalRules 显式放行)
+        //   Phase 4:同 s_approvalRequiredToolNames 同步追加 CronCreate/Monitor/ScheduleWakeup —— 两边必须保持一致
+        //     否则 HasApprovalRequiredTools 判定 true 但 WrapApprovalRequiredTools 不包,会出现
+        //     "挂了 ToolApprovalAgent 但没有 ApprovalRequiredAIFunction" 的伪审批(走 Ask fallback 不出审批请求)
         //   公开类型 ctor(AIFunction inner),MEAI 10.7 / MAF 1.13 验证过
         private static IEnumerable<AIFunction> WrapApprovalRequiredTools(IReadOnlyList<AIFunction> source)
         {
             var requiresApproval = new HashSet<string>(StringComparer.Ordinal)
             {
                 "Bash", "PowerShell", "RunScript", "Write", "Edit", "NotebookEdit",
+                "CronCreate", "Monitor", "ScheduleWakeup",
             };
             foreach (var tool in source)
             {
@@ -344,11 +356,38 @@ namespace ClawCode.Agents
         {
             // 工具参数可能是 IDictionary<string, object?> 或 AIFunctionArguments 等多种形态
             //   统一抽成 (key, value-string) 列表,policy.Ask/Deny 走 Ask fallback
+            //   Phase 4:调度类工具追加 argKey —— CronCreate 抽 cron 表达式,Monitor 抽 command
+            //     (长驻命令内容判断),ScheduleWakeup 抽 when 时间串。注意:这些都是"参数字符串"语义,
+            //     不走 Bash/Edit 那种 workspace 目录判断(cron/when 是纯时间或长驻进程标识),所以
+            //     ConfigurablePermissionPolicy 那边的 workspace 约束不动 —— 抽出来直接送 policy.Evaluate。
+            //
+            // Phase 4 fast-path:Monitor 工具的轮询路径。
+            //   LLM 在 Monitor 启动后会反复以 Monitor(command="mon-xxxxxx") 调用同一轮询,每次都到
+            //   ToolApprovalAgent 这一层被本 EvaluateForTool 拦下。如果直接走 policy.Evaluate,
+            //   "mon-xxxxxx" 字符串跟用户 Allow 规则(例如 "Monitor(dotnet *)")永远不会匹配,
+            //   结果就是每次 poll 都弹审批(且 ToolApprovalAgent 实际上每次都判 Ask 输出 ToolApprovalRequestContent)。
+            //   实际上 MonitorTool.cs:437-488 内部 segment 1a (IsLikelyMonitorId 检查) 已经在工具入口识别
+            //   mon-XXXXXX 形态并走轮询分支,根本不会启动新进程 —— 我们在这里放行只影响审批层,不影响
+            //   工具执行语义。
+            //   判别:见 IsLikelyMonitorPollId —— 必须跟 MonitorTool.IsLikelyMonitorId 严格同步:
+            //     长度 10 + "mon-" 前缀 + 6 位 base36 小写字符。如未来 MonitorTool 改 ID 格式
+            //     (长度 / 前缀 / base36 → 其它形式),这里必须同步,否则会重新出现"轮询弹审批"的回归。
+            if (fcc.Name == "Monitor"
+                && TryExtractStringArg(fcc.Arguments, "command", out var monitorCmd)
+                && IsLikelyMonitorPollId(monitorCmd))
+            {
+                return CommandVerdict.Allow;
+            }
+
             var argKey = fcc.Name switch
             {
                 "Bash" or "PowerShell" or "RunScript" => "command",
                 "Write" or "Edit" => "path",
                 "NotebookEdit" => "notebook_path",
+                // Phase 4 调度类
+                "CronCreate" => "cron",
+                "Monitor" => "command",
+                "ScheduleWakeup" => "when",
                 _ => null,
             };
             if (argKey is null)
@@ -367,6 +406,47 @@ namespace ClawCode.Agents
                 return CommandVerdict.Ask;
             }
             return policy.Evaluate(fcc.Name, commandLike).Verdict;
+        }
+
+        // 同步约束:本方法必须与 MonitorTool.cs:477-488 (IsLikelyMonitorId) 保持完全等价。
+        //   如果未来 MonitorTool 改 monitor id 格式(长度/前缀/base36 范围),必须同步修改这里,
+        //   否则会出现轮询路径再次被审批拦截的回归。
+        //   判定:command.Length == 10 && command[0..3] == "mon-" && [4..9] 全是 [0-9a-z]。
+        //   不复制 MonitorTool 内部完整实现,以本方法作为本类的权威等价实现(命名与 MonitorTool 对齐)。
+        private static bool IsLikelyMonitorPollId(string? command)
+        {
+            if (command is null || command.Length != 10) return false;
+            if (command[0] != 'm' || command[1] != 'o' || command[2] != 'n' || command[3] != '-') return false;
+            for (int i = 4; i < command.Length; i++)
+            {
+                char c = command[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        // 抽 argKey 对应的字符串值(用 TryGetValue 判 null,供 fast-path 使用)。
+        //   不抛异常 —— 取不到直接返 false。
+        private static bool TryExtractStringArg(IDictionary<string, object?>? arguments, string key, out string value)
+        {
+            value = string.Empty;
+            if (arguments is null || !arguments.TryGetValue(key, out var v) || v is null)
+            {
+                return false;
+            }
+            string? s = v switch
+            {
+                string str => str,
+                System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.String => je.GetString(),
+                _ => v.ToString(),
+            };
+            if (string.IsNullOrEmpty(s))
+            {
+                return false;
+            }
+            value = s;
+            return true;
         }
 
         private static string ExtractStringArg(IDictionary<string, object?>? arguments, string key)
