@@ -1,10 +1,12 @@
 using ClawCode.Agents;
+using ClawCode.Agents.Scheduling;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
 using ClawCode.Host;
 using ClawCode.Host.Ipc;
 using ClawCode.TUI.Approval;
 using ClawCode.TUI.Rendering;
+using ClawCode.TUI.Scheduling;
 using Microsoft.Extensions.AI;
 using Spectre.Console;
 using System;
@@ -103,10 +105,10 @@ namespace ClawCode.TUI
 
             // ============== 3. TUI 专属运行期装配(TracePanel + ChatDisplay + ChatLoop)==============
             // TracePanel 默认 Enabled=false -- 流式期间不打印,跟 LLM 输出不交错
-            //   Phase 5+:调度子系统(SchedulingRegistry)已在 BuiltHost 内挂载,fire 触发会被
-            //   NullAgentInjector 吞掉 —— Phase 6 才接入 TuiAgentInjector 把 prompt enqueue 进
-            //   ChatLoop 输入队列,真正把 cron/wakeup fire 路径打通。当前 ChatLoop 构造不感知
-            //   schedulingRegistry,本阶段不传。
+            // Phase 6:chatLoop 装配完后立刻 SetInjector -- 让 SchedulingRegistry 的 cron/wakeup fire
+            //   走 TuiAgentInjector -> ChatLoop._externalPrompts -> 横幅渲染。
+            //   BuildAsync 内部 Start SchedulingRegistry 时还没 chatLoop,先用 NullAgentInjector 起跑,
+            //   这里两阶段补齐(竞态窗口:~10ms,首次 tick 还没到 -> 不会丢 fire)。
             var tracePanel = new TracePanel();
             var display = new ChatDisplay();
             var chatLoop = new ChatLoop(
@@ -114,6 +116,9 @@ namespace ClawCode.TUI
                 host.ToolsConfig, host.SessionStore, host.Welcome,
                 host.MemoryStore, host.CheckpointStore,
                 host.Summarization, host.MaxTokenCompact);
+            // Phase 6:把 SchedulingRegistry 的 fire 桥接到 ChatLoop 输入队列
+            //   SchedulingConfig.Enabled=false 时 host.SchedulingRegistry 是 null,?. 短路安全
+            host.SchedulingRegistry?.SetInjector(new TuiAgentInjector(chatLoop));
 
             // ============== 4. Ctrl+C 用 CancellationToken 转发 ==============
             // 不用 exitRequested 标志位的原因:ct 能透传到 SendAsync,LLM 流能立即中断
@@ -219,6 +224,11 @@ namespace ClawCode.TUI
             var ipcLoop = new IpcLoop(
                 host, reader, writer, sourceCache,
                 approvalPool, commandApprovalPool, renderer);
+
+            // Phase 6:把 SchedulingRegistry 的 fire 桥接到 IPC stdout
+            //   IpcAgentInjector 拿到 writer -> 写 WakeupEventMessage 顶层事件
+            //   SchedulingConfig.Enabled=false 时 host.SchedulingRegistry 是 null,?. 短路安全
+            host.SchedulingRegistry?.SetInjector(new IpcAgentInjector(writer));
 
             // Ctrl+C 转 cts(跟 TUI 一致),让 IpcLoop 能优雅退出
             //   注意:IPC 模式不写 AnsiConsole.MarkupLine -- stdout 严禁人类日志

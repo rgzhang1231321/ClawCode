@@ -1,4 +1,5 @@
 ﻿using ClawCode.Agents;
+using ClawCode.Agents.Scheduling;
 using ClawCode.Agents.Tools;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Memory;
@@ -16,6 +17,7 @@ using OpenAI.Chat;
 using Spectre.Console;
 using System;
 using System.ClientModel;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -27,8 +29,10 @@ namespace ClawCode.TUI
     /// 主 REPL 循环 + 命令分发 + trace pump 的持有者。
     /// Program.cs 只负责装配,运行期所有状态在这里。
     /// IAsyncDisposable:agent + trace pump 都在 DisposeAsync 里清理,Program 的 finally 只调它一次。
+    /// Phase 6:实现 <see cref="IExternalPromptSink"/> -- SchedulingRegistry fire 的 cron/wakeup prompt
+    ///   通过 <see cref="EnqueueExternalPrompt"/> 入队,RunAsync 在每次 PromptUserInput 之前 drain。
     /// </remarks>
-    public sealed class ChatLoop : IAsyncDisposable
+    public sealed class ChatLoop : IAsyncDisposable, IExternalPromptSink
     {
 
         // ---- 构造注入的依赖(运行期不变) ----
@@ -77,6 +81,24 @@ namespace ClawCode.TUI
         //   后续如果嫌频繁/不频繁,可挪到 ToolsConfig 暴露给用户调
         private const int CheckpointInterval = 10;
 
+        // Phase 6:SchedulingRegistry fire 的 prompt 入队 here,RunAsync 每次输入前 drain。
+        //   ConcurrentQueue:TickAsync 跟 RunAsync 主循环不同线程,需要无锁并发安全。
+        private readonly ConcurrentQueue<ExternalPrompt> _externalPrompts = new();
+
+        // Phase 6:ExternalPrompt -- kind="cron"|"wakeup",sourceId 给将来 UI 关联用(目前仅 banner 区分)
+        private sealed record ExternalPrompt(string Prompt, string Kind, string SourceId);
+
+        /// <summary>
+        /// Phase 6:IExternalPromptSink 实现 -- SchedulingRegistry 通过 TuiAgentInjector 调本方法,
+        /// 把 cron/wakeup fire 的 prompt 入队。非阻塞(纯内存 queue)。
+        /// RunAsync 在每次 PromptUserInput 之前调 DrainExternalPromptsAsync 把队列清空 + 弹横幅。
+        /// </summary>
+        public void EnqueueExternalPrompt(string prompt, string kind, string sourceId)
+        {
+            if (string.IsNullOrWhiteSpace(prompt)) return;   // 防 LLM 给空 prompt 把 UI 刷爆
+            _externalPrompts.Enqueue(new ExternalPrompt(prompt, kind, sourceId));
+        }
+
         public ChatLoop(AgentFactory factory, ChatDisplay display, TracePanel tracePanel, IFrameworkTrace trace, AgentConfig config, ToolsConfig toolsConfig, SessionStore sessionStore, WelcomeInfo welcome, IMemoryStore? memory = null, DecisionLogStore? checkpointStore = null, SummarizationMode summarization = SummarizationMode.Truncate, int? maxTokenCompact = null)
         {
             _factory = factory;
@@ -107,6 +129,10 @@ namespace ClawCode.TUI
             {
                 try
                 {
+                    // Phase 6:在 PromptUserInput 之前 drain 一次 SchedulingRegistry fire 入队的 prompt。
+                    //   一次性把当前队列里所有 prompt 弹横幅 -- 用户看到 "⏰ wakeup-fired: ..." 后
+                    //   自己决定要不要把这条 prompt 粘进输入框 send 出去(对齐 Phase 6 决策 #3:不自动注入)。
+                    await DrainExternalPromptsAsync(ct).ConfigureAwait(false);
                     var input = (await _display.PromptUserInput(ct).ConfigureAwait(false)).Trim();
                     if (string.IsNullOrWhiteSpace(input))
                     {
@@ -146,6 +172,31 @@ namespace ClawCode.TUI
             await TryWriteSessionSummaryAsync(CancellationToken.None).ConfigureAwait(false);
             // 正常退出路径打印告别;Ctrl+C 那条路径也会走这里(break 后到这)
             _display.RenderGoodbye();
+        }
+
+        // Phase 6:drain 一次 _externalPrompts 队列,把每条 prompt 用 ChatDisplay 弹横幅。
+        //   不自动 send -- 用户看到横幅后自己决定要不要把 prompt 粘进输入框。
+        //   同一次 drain 可能有多条(cron + wakeup 同时 fire),全部按 FIFO 顺序弹横幅。
+        //   ct 取消 -> 静默退出(用户 Ctrl+C 时没必要继续弹横幅)。
+        private async Task DrainExternalPromptsAsync(CancellationToken ct)
+        {
+            // 队列为空快速短路 -- 多数 tick 不会 fire,避免无谓分配
+            if (_externalPrompts.IsEmpty) return;
+
+            var drained = new List<ExternalPrompt>();
+            while (_externalPrompts.TryDequeue(out var p))
+            {
+                drained.Add(p);
+                if (ct.IsCancellationRequested) break;
+            }
+            if (drained.Count == 0) return;
+
+            foreach (var p in drained)
+            {
+                if (ct.IsCancellationRequested) break;
+                _display.RenderWakeupFireBanner(p.Prompt, p.Kind);
+                await Task.CompletedTask.ConfigureAwait(false);   // 保 async 签名(将来可能加异步落盘 / 通知)
+            }
         }
 
         private async Task HandleMessageAsync(string input, CancellationToken ct)

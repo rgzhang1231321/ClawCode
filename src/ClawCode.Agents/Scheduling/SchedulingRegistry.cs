@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Threading;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
 
@@ -12,7 +13,12 @@ namespace ClawCode.Agents.Scheduling;
 public sealed class SchedulingRegistry : IAsyncDisposable
 {
     private readonly SchedulingConfig _config;
-    private readonly IAgentInjector _injector;
+    // Phase 6:non-readonly + Volatile.Read/SetInjector 用 Interlocked.Exchange --
+    //   BuildAsync 先用 NullAgentInjector 起跑(避免 chatLoop/writer 还没建出来时 tick 抢跑),
+    //   宿主 TUI/IPC 在 chatLoop / writer 装配完后调 SetInjector 把真实注入器塞进来。
+    //   极小竞态:SetInjector 之前那一两次 tick 用 NullInjector -> 该次 fire 被吞,下一次 tick 用新注入器。
+    //   对 cron(分钟级)/wakeup(秒级)可接受,不加锁简化。
+    private IAgentInjector _injector;
     private readonly IFrameworkTrace? _trace;
     private readonly CronPersistenceStore? _persistence;
 
@@ -36,6 +42,21 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         _trace = trace;
         _persistence = persistence;
         _tickTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+    }
+
+    /// <summary>
+    /// Phase 6:运行期替换 injector -- 宿主(TUI/IPC)在 BuildAsync 后调一次。
+    /// 用 Interlocked.Exchange 保证 TickAsync 跨线程读到一致引用。
+    /// null -> 兜底到 NullAgentInjector.Instance(避免 TickAsync NRE)。
+    /// </summary>
+    /// <remarks>
+    /// 设计动机:BuildAsync 必须先 Start SchedulingRegistry(让 cron 持久化加载 + 工具注册走通),
+    /// 但此时 TUI 的 ChatLoop / IPC 的 IpcProtocolWriter 还没建出来,无法传 injector 进 ctor。
+    /// 所以宿主走"先 null 起跑,后 SetInjector 注入"两阶段装配。
+    /// </remarks>
+    public void SetInjector(IAgentInjector? injector)
+    {
+        Interlocked.Exchange(ref _injector, injector ?? NullAgentInjector.Instance);
     }
 
     public int CronCount => _cronJobs.Count;
@@ -378,6 +399,9 @@ public sealed class SchedulingRegistry : IAsyncDisposable
     private async Task TickAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
+        // Phase 6:Volatile.Read 保证读到 SetInjector 最新写入的引用
+        //   (Interlocked.Exchange 在另一线程写入后,本线程 Volatile.Read 能看到)。
+        var injector = Volatile.Read(ref _injector);
 
         // 1) 处理 wakeup(优先,简单,one-shot)
         foreach (var wakeup in _wakeups.Values.ToList())
@@ -394,7 +418,7 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             }
             if (shouldFire)
             {
-                await _injector.InjectAsync(wakeup.Prompt, "wakeup", wakeup.Id, ct).ConfigureAwait(false);
+                await injector.InjectAsync(wakeup.Prompt, "wakeup", wakeup.Id, ct).ConfigureAwait(false);
                 _wakeups.TryRemove(wakeup.Id, out _);  // one-shot,fire 后删除
             }
         }
@@ -423,7 +447,7 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             }
             if (shouldFire)
             {
-                await _injector.InjectAsync(cron.Prompt, "cron", cron.Id, ct).ConfigureAwait(false);
+                await injector.InjectAsync(cron.Prompt, "cron", cron.Id, ct).ConfigureAwait(false);
                 // 持久化更新后的状态
                 _ = _persistence?.SaveAsync(_cronJobs.Values);
             }

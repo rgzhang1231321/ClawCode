@@ -371,6 +371,23 @@ namespace ClawCode.TUI.Rendering
                 AnsiConsole.MarkupLine("[grey]{0}[/]", Markup.Escape(message));
         }
 
+        /// <summary>
+        /// Phase 6:渲染 wakeup/cron fire 横幅 -- 在用户输入提示之前展示。
+        /// kind="wakeup" -> "⏰ wakeup-fired: <prompt>",kind="cron" -> "🔥 cron-fired: <prompt>"。
+        /// 长 prompt 截断到 200 字符避免撑爆终端;Markup.Escape 防 prompt 里的 [ / ] 被 Spectre 当样式标签。
+        /// virtual -- TestChatDisplay 可 override 把输出拦到内存列表,避免污染测试控制台。
+        /// </summary>
+        public virtual void RenderWakeupFireBanner(string prompt, string kind)
+        {
+            var header = kind == "cron" ? "🔥 cron-fired" : "⏰ wakeup-fired";
+            var preview = prompt.Length > 200 ? prompt[..200] + "..." : prompt;
+            lock (ConsoleGate.Sync)
+            {
+                AnsiConsole.MarkupLine($"[bold rgb(215,153,33)]{header}[/]: [white]{Markup.Escape(preview)}[/]");
+                AnsiConsole.WriteLine();
+            }
+        }
+
         // /tools [filter] —— filter 为空列全部;非空按工具名子串过滤(大小写不敏感)
         //   maxRows:超过则截断,末尾打 footer("显示 N/M 个工具")—— 防 MCP 加载 100+ 工具刷屏
         //   showDescription:false 时只列工具名(更紧凑)

@@ -155,6 +155,10 @@ namespace ClawCode.Host.Ipc
     [JsonDerivedType(typeof(CompactedEvent), "compacted")]
     [JsonDerivedType(typeof(ResultEvent), "result")]
     [JsonDerivedType(typeof(ErrorEvent), "error")]
+    // Phase 6:调度子系统 fire 通知 -- 独立顶层事件,不复用 chunk union。
+    //   走单独 type 让插件按 "wakeup_event" 分发,不跟 chunk 流的 kind 字段串扰。
+    //   IpcAgentInjector 在 SchedulingRegistry.TickAsync 里调 IpcProtocolWriter.Write(...) 发出。
+    [JsonDerivedType(typeof(WakeupEventMessage), "wakeup_event")]
     public abstract record IpcEvent();
 
     /// <summary>§2.3 hello_ack:握手成功回执,带 agentConfigSnapshot(不含 ApiKey 明文)。</summary>
@@ -263,6 +267,26 @@ namespace ClawCode.Host.Ipc
     /// fatal=true 时插件应尝试重启 CLI。
     /// </summary>
     public sealed record ErrorEvent(string Code, string Message, bool Fatal) : IpcEvent();
+
+    /// <summary>
+    /// Phase 6:调度子系统 cron/wakeup fire 通知。
+    /// 由 <see cref="IpcAgentInjector"/> 在 <see cref="SchedulingRegistry.TickAsync"/> 路径上发出,
+    /// 经 <see cref="IpcProtocolWriter"/> 序列化成一行 NDJSON 推到 stdout。
+    /// </summary>
+    /// <remarks>
+    /// 设计决策(对齐 Phase 6 决策 #3:不自动注入,用户主动选择):
+    ///   <list type="bullet">
+    ///     <item>协议层只负责"通知",插件收到后弹窗 / 高亮让用户决定是否 send 出这条 prompt;</item>
+    ///     <item>不在 CLI 侧自动 enqueue 对应 send -- 那样会越过用户审批,跟 ToolApprovalAgent 的语义冲突。</item>
+    ///   </list>
+    /// 字段:
+    ///   <list type="bullet">
+    ///     <item><c>Prompt</c>:cron/wakeup 的 prompt 文本(可能是任意长度,插件侧自己截断);</item>
+    ///     <item><c>SourceId</c>:任务 id("cron-xxxxxx" / "wakeup-xxxxxx"),供插件去重或关联已展示条目;</item>
+    ///     <item><c>Kind</c>:"cron" 或 "wakeup",让插件用不同图标 / 颜色区分。</item>
+    ///   </list>
+    /// </remarks>
+    public sealed record WakeupEventMessage(string Prompt, string SourceId, string Kind) : IpcEvent();
 
     /// <summary>错误详情(嵌套在 ResultEvent.Error / ErrorEvent 的标准字段)。</summary>
     public sealed record IpcErrorDetail(string Code, string Message, bool Fatal);
