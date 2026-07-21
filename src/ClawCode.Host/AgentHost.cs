@@ -337,7 +337,7 @@ namespace ClawCode.Host
                     ? Path.Combine(configDir, "cron-jobs.json")
                     : schedulingConfig.CronPersistFile;
                 CronPersistenceStore? cronPersistence = schedulingConfig.PersistJobs
-                    ? new CronPersistenceStore(cronPersistPath)
+                    ? new CronPersistenceStore(cronPersistPath, schedulingConfig.DefaultTimezone)
                     : null;
 
                 // Phase 5 阶段用 NullAgentInjector —— fire-and-forget 兜底,不真正注入到 ChatLoop。

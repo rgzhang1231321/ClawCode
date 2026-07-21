@@ -11,6 +11,9 @@ namespace ClawCode.Agents.Scheduling;
 public sealed class CronPersistenceStore : IDisposable
 {
     private readonly string _path;
+    // Phase 9.1:持久化加载时按 job.Timezone(留空 -> 此默认)算首次 NextFireAt,
+    //   跟运行期 TickAsync 行为保持一致。默认 Asia/Shanghai 与 SchedulingConfig.DefaultTimezone 对齐。
+    private readonly string _defaultTimezone;
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
@@ -20,11 +23,12 @@ public sealed class CronPersistenceStore : IDisposable
 
     public string Path => _path;
 
-    public CronPersistenceStore(string path)
+    public CronPersistenceStore(string path, string defaultTimezone = "Asia/Shanghai")
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new ArgumentException("path cannot be empty", nameof(path));
         _path = path;
+        _defaultTimezone = string.IsNullOrWhiteSpace(defaultTimezone) ? "Asia/Shanghai" : defaultTimezone;
     }
 
     public async Task<IReadOnlyList<CronJob>> LoadAsync(CancellationToken ct = default)
@@ -48,7 +52,9 @@ public sealed class CronPersistenceStore : IDisposable
                 }
 
                 var now = DateTimeOffset.UtcNow;
-                var nextFire = expr!.GetNextOccurrence(now);
+                // Phase 9.1:按 job.Timezone(或 store 默认)算首次 NextFireAt,
+                //   之前用 UTC → Beijing 9 点 cron 重启后第一次会在 17:00 Beijing 触发(错 8h)。
+                var nextFireUtc = ComputeNextFire(expr!, rec.Timezone, now);
                 var job = new CronJob(
                     id: rec.Id,
                     expression: expr,
@@ -58,7 +64,7 @@ public sealed class CronPersistenceStore : IDisposable
                     timezone: rec.Timezone ?? "",
                     oneShot: rec.OneShot,
                     createdAt: rec.CreatedAt,
-                    nextFireAt: nextFire);
+                    nextFireAt: nextFireUtc);
                 job.LastFiredAt = rec.LastFiredAt;
                 job.FireCount = rec.FireCount;
                 jobs.Add(job);
@@ -69,6 +75,27 @@ public sealed class CronPersistenceStore : IDisposable
         {
             Console.Error.WriteLine($"[Cron] 持久化文件读取失败 '{_path}': {ex.Message}");
             return Array.Empty<CronJob>();
+        }
+    }
+
+    /// <summary>
+    /// Phase 9.1:持久化加载时按 job 的 Timezone 算首次 NextFireAt。
+    ///   之前用 UTC 计算 → Beijing 9 点 cron 重启后第一次会在 17:00 Beijing 触发(错 8h)。
+    ///   用 CronTimezoneShifter 按 tz 偏移换算,跟运行期 TickAsync 行为一致。
+    ///   非法 tz → fallback 到 UTC(不阻断启动,跟 TickAsync 兜底一致)。
+    /// </summary>
+    private DateTimeOffset ComputeNextFire(CronExpression expr, string? jobTimezone, DateTimeOffset nowUtc)
+    {
+        var tzId = string.IsNullOrWhiteSpace(jobTimezone) ? _defaultTimezone : jobTimezone;
+        try
+        {
+            var tz = TimeZoneInfo.FindSystemTimeZoneById(tzId);
+            return CronTimezoneShifter.GetNextOccurrenceInTimezone(expr.Schedule, nowUtc, tz);
+        }
+        catch (TimeZoneNotFoundException)
+        {
+            // tz 找不到 → fallback UTC,跟 TickAsync 之前的行为一致(不阻断启动)
+            return expr.GetNextOccurrence(nowUtc);
         }
     }
 
