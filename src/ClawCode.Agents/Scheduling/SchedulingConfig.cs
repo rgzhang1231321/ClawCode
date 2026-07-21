@@ -15,6 +15,10 @@ public sealed record SchedulingConfig
     public bool PersistJobs { get; init; } = true;
     // CronPersistFile:留空 -> ~/.clawcode/cron-jobs.json(由装配层 AgentHost 解析)
     public string CronPersistFile { get; init; } = "";
+    // DefaultTimezone:项目级默认时区(IANA id)。LLM 建 cron/wakeup 未显式指定 timezone 时,
+    //   调度按此时区解释表达式(而非 UTC 或系统本地时区)。默认北京时间 Asia/Shanghai(UTC+8)。
+    //   job.Timezone 留空 -> fallback 到本字段;显式指定则用 job 自己的。
+    public string DefaultTimezone { get; init; } = "Asia/Shanghai";
     // DefaultMonitorTimeoutMs:LLM 未指定 durationMs 时的默认值
     public int DefaultMonitorTimeoutMs { get; init; } = 60_000;
     // MaxMonitorDurationMs:硬上限,LLM 指定再大也截断

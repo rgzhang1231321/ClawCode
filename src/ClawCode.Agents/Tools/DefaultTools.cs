@@ -97,7 +97,8 @@ namespace ClawCode.Agents.Tools
         ///
         /// 注册策略(参照 <see cref="CreateShellToolSet"/>):
         ///   - registry 必填,负责持有 cron/wakeup/monitor 任务表
-        ///   - config 必填(Monitor 需要 SchedulingConfig.DefaultMonitorTimeoutMs / MaxMonitorDurationMs)
+        ///   - config 必填(Monitor 需要 SchedulingConfig.DefaultMonitorTimeoutMs / MaxMonitorDurationMs;
+        ///     Phase 9 起 CronCreate / ScheduleWakeup 也接收 config,空 timezone 时 fallback 到 config.DefaultTimezone)
         ///   - permissions 可空 —— null 时跳过工具内部 policy hook,完全依赖 ToolApprovalAgent 拦截
         ///
         /// Phase 7 起:调度子系统使用独立的 Scheduling.Allow / Scheduling.Deny policy(由 AgentHost.BuildAsync 构造并传入),
@@ -113,10 +114,10 @@ namespace ClawCode.Agents.Tools
 
             return new AIFunction[]
             {
-                CronCreateTool.Create(registry, permissions),
+                CronCreateTool.Create(registry, config, permissions),
                 CronDeleteTool.Create(registry),
                 CronListTool.Create(registry),
-                ScheduleWakeupTool.Create(registry, permissions),
+                ScheduleWakeupTool.Create(registry, config, permissions),
                 MonitorTool.Create(registry, config, permissions),
             };
         }

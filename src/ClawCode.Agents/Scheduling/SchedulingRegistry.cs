@@ -31,6 +31,10 @@ public sealed class SchedulingRegistry : IAsyncDisposable
     private Task? _loopTask;
     private bool _disposed;
 
+    // Phase 9:TimeZoneInfo 解析缓存(FindSystemTimeZoneById 有 IO/查表开销,避免每次 tick 重复解析)。
+    //   跨实例共享(static)—— TimeZoneInfo 不可变,线程安全。
+    private static readonly ConcurrentDictionary<string, TimeZoneInfo> s_tzCache = new();
+
     public SchedulingRegistry(
         SchedulingConfig config,
         IAgentInjector? injector = null,
@@ -95,10 +99,30 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             return false;
         }
 
+        // Phase 9:resolve timezone —— job.Timezone 留空 -> 用 _config.DefaultTimezone(默认北京时间)。
+        //   注册期校验一次 IANA id 合法性,避免每次 tick 再解析;非法直接拒绝。
+        var effectiveTimezone = string.IsNullOrWhiteSpace(timezone) ? _config.DefaultTimezone : timezone;
+        TimeZoneInfo tz;
+        try
+        {
+            tz = s_tzCache.GetOrAdd(effectiveTimezone, TimeZoneInfo.FindSystemTimeZoneById);
+        }
+        catch (TimeZoneNotFoundException)
+        {
+            error = $"Unknown timezone '{effectiveTimezone}' (IANA id expected, e.g. 'Asia/Shanghai', 'UTC')";
+            return false;
+        }
+        catch (InvalidTimeZoneException)
+        {
+            error = $"Invalid timezone '{effectiveTimezone}'";
+            return false;
+        }
+
         var now = DateTimeOffset.UtcNow;
-        var next = expr!.GetNextOccurrence(now);
+        // 首次 NextFireAt 也按 tz 算,保证与 tick 里的换算一致
+        var next = CronTimezoneShifter.GetNextOccurrenceInTimezone(expr!.Schedule, now, tz);
         var newId = GenerateId("cron");
-        var job = new CronJob(newId, expr, cron, description, prompt, timezone, oneShot, now, next);
+        var job = new CronJob(newId, expr, cron, description, prompt, effectiveTimezone, oneShot, now, next);
 
         if (!_cronJobs.TryAdd(newId, job))
         {
@@ -442,7 +466,9 @@ public sealed class SchedulingRegistry : IAsyncDisposable
                 }
                 else
                 {
-                    cron.NextFireAt = cron.Expression.GetNextOccurrence(now);
+                    // Phase 9:用 cron job 自己的 Timezone(或 config.DefaultTimezone)算下次触发
+                    var tz = ResolveTimezone(cron);
+                    cron.NextFireAt = CronTimezoneShifter.GetNextOccurrenceInTimezone(cron.Expression.Schedule, now, tz);
                 }
             }
             if (shouldFire)
@@ -522,5 +548,23 @@ public sealed class SchedulingRegistry : IAsyncDisposable
                 chars[i] = s_base36[s_rng.Next(36)];
         }
         return $"{prefix}-{new string(chars)}";
+    }
+
+    /// <summary>
+    /// Phase 9:按 job.Timezone(留空 -> _config.DefaultTimezone)解析 TimeZoneInfo,走 s_tzCache 缓存。
+    /// 注册期已校验过合法性,这里理论上不会抛;万一持久化文件带了非法 tz,兜底到 UTC 不挂 tick。
+    /// </summary>
+    private TimeZoneInfo ResolveTimezone(CronJob job)
+    {
+        var id = string.IsNullOrWhiteSpace(job.Timezone) ? _config.DefaultTimezone : job.Timezone;
+        try
+        {
+            return s_tzCache.GetOrAdd(id, TimeZoneInfo.FindSystemTimeZoneById);
+        }
+        catch (Exception)
+        {
+            // 非法 tz(理论上注册期已拦截)-> 兜底 UTC,避免 tick 抛异常挂 loop
+            return TimeZoneInfo.Utc;
+        }
     }
 }

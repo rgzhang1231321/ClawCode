@@ -11,22 +11,28 @@ namespace ClawCode.Agents.Tools;
 public sealed class ScheduleWakeupTool
 {
     private readonly SchedulingRegistry _registry;
+    private readonly SchedulingConfig? _config;
     private readonly ICommandPermissionPolicy? _permissions;
 
-    private ScheduleWakeupTool(SchedulingRegistry registry, ICommandPermissionPolicy? permissions)
+    private ScheduleWakeupTool(SchedulingRegistry registry, SchedulingConfig? config, ICommandPermissionPolicy? permissions)
     {
         _registry = registry;
+        _config = config;
         _permissions = permissions;
     }
 
-    public static AIFunction Create(SchedulingRegistry registry, ICommandPermissionPolicy? permissions = null)
+    public static AIFunction Create(
+        SchedulingRegistry registry,
+        SchedulingConfig? config = null,
+        ICommandPermissionPolicy? permissions = null)
     {
         return AIFunctionFactory.Create(
-            new ScheduleWakeupTool(registry, permissions).ScheduleWakeupAsync,
+            new ScheduleWakeupTool(registry, config, permissions).ScheduleWakeupAsync,
             name: "ScheduleWakeup",
             description: "Schedule a one-shot wakeup: at the specified time, the prompt is injected into the agent. " +
                 "After firing the wakeup is automatically removed (not persisted). " +
                 "Accepts ISO 8601 UTC, relative durations ('in 30m', 'in 2h', 'in 1d'), or natural language ('at 9am', 'tomorrow at 8am'). " +
+                "Empty timezone uses SchedulingConfig.DefaultTimezone (default 'Asia/Shanghai', Beijing time) for natural-language parsing. " +
                 "Maximum lead time is configurable via SchedulingConfig.MaxWakeupLeadTimeMs (default 7 days).");
     }
 
@@ -38,7 +44,7 @@ public sealed class ScheduleWakeupTool
         string when,
         [Description("Short description for logging. Max 80 chars recommended.")]
         string description = "",
-        [Description("IANA timezone for parsing natural language in 'when'. Empty = UTC for ISO, local for natural language.")]
+        [Description("IANA timezone for parsing natural language in 'when'. Empty = SchedulingConfig.DefaultTimezone (default 'Asia/Shanghai', Beijing time). ISO 8601 inputs are unaffected (parsed as UTC/offset).")]
         string timezone = "",
         CancellationToken cancellationToken = default)
     {
@@ -60,20 +66,23 @@ public sealed class ScheduleWakeupTool
         if (string.IsNullOrWhiteSpace(prompt))
             return Task.FromResult("[Error] prompt is required");
 
-        // 3) 解析 timezone
-        //   契约(见 description):timezone 为空时 -> ISO 走 UTC(NaturalTimeParser 对 ISO 用 AssumeUniversal,忽略 tz),
-        //   自然语言走 local。所以空 tz 传 TimeZoneInfo.Local 即可满足两者:ISO 不受 tz 影响仍是 UTC,
-        //   自然语言按本地时区解释。显式 timezone 仍走 FindSystemTimeZoneById。
+        // 3) 解析 effective timezone
+        //   Phase 9:空 timezone -> 用 config.DefaultTimezone(默认北京时间 Asia/Shanghai)。
+        //   ISO 输入不受 tz 影响(NaturalTimeParser 对 ISO 用 AssumeUniversal,仍规范为 UTC);
+        //   自然语言按 effectiveTimezone 解释。显式 timezone 优先。
+        string effectiveTimezone = string.IsNullOrWhiteSpace(timezone) && _config is not null
+            ? _config.DefaultTimezone
+            : timezone;
         TimeZoneInfo tz;
         try
         {
-            tz = string.IsNullOrWhiteSpace(timezone)
+            tz = string.IsNullOrWhiteSpace(effectiveTimezone)
                 ? TimeZoneInfo.Local
-                : TimeZoneInfo.FindSystemTimeZoneById(timezone);
+                : TimeZoneInfo.FindSystemTimeZoneById(effectiveTimezone);
         }
         catch (Exception ex)
         {
-            return Task.FromResult($"[Error] Invalid timezone '{timezone}': {ex.Message}");
+            return Task.FromResult($"[Error] Invalid timezone '{effectiveTimezone}': {ex.Message}");
         }
 
         // 4) 解析 when

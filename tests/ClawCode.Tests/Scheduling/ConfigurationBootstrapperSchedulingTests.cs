@@ -37,4 +37,35 @@ public class ConfigurationBootstrapperSchedulingTests
         Assert.False(appConfig.Scheduling.AllowShellInMonitor);
         Assert.Equal(7 * 24 * 3600 * 1000, appConfig.Scheduling.MaxWakeupLeadTimeMs);
     }
+
+    /// <summary>
+    /// Phase 9.0:验证新增的 DefaultTimezone 字段能从 appsettings.json 的 Scheduling section 绑定。
+    /// 用临时目录写一份最小 config,避免依赖用户级目录(CI 上更稳)。
+    /// </summary>
+    [Fact]
+    public void DefaultTimezone_BindsFromJson()
+    {
+        var tempDir = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), $"claw-cfg-tz-{System.Guid.NewGuid():N}");
+        System.IO.Directory.CreateDirectory(tempDir);
+        try
+        {
+            var json = """
+            {
+              "Scheduling": {
+                "Enabled": true,
+                "DefaultTimezone": "Asia/Shanghai"
+              }
+            }
+            """;
+            System.IO.File.WriteAllText(System.IO.Path.Combine(tempDir, "appsettings.json"), json);
+
+            var appConfig = ConfigurationBootstrapper.Load(tempDir);
+            Assert.Equal("Asia/Shanghai", appConfig.Scheduling.DefaultTimezone);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }
