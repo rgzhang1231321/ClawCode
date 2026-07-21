@@ -4,6 +4,10 @@ bin-release/
 [Oo]bj/
 [Bb]in/
 
+# Test Results:Visual Studio / `dotnet test` / `vstest.console` 三方都会输出 trx/xml/coverage
+#   tests/**/TestResults 都属于构建产物,不进仓库
+**/TestResults/
+
 # Other files and folders
 .settings/
 

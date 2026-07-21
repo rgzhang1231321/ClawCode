@@ -56,8 +56,7 @@ namespace ClawCode.TUI
             }
             catch { /* broken terminal - don't block startup */ }
 
-            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var configDir = Path.Combine(userProfile, ".clawcode");
+            var (userProfile, configDir) = ResolveConfigPaths();
 
             // ============== 1. TUI 专属装配(都依赖 console / Spectre)==============
             // trace + workspaceAccess + approvalCallback:三者必须共享同一份
@@ -178,8 +177,7 @@ namespace ClawCode.TUI
         /// </summary>
         private static async Task<int> RunIpcModeAsync()
         {
-            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var configDir = Path.Combine(userProfile, ".clawcode");
+            var (userProfile, configDir) = ResolveConfigPaths();
 
             // IPC 专属装配:trace + workspaceAccess + approvalCallback(IpcApprovalCallback)
             //   跟 TUI 共用 BuiltHost,但 approvalCallback / planApprovalCallback 是 IPC 自己的
@@ -249,6 +247,34 @@ namespace ClawCode.TUI
                 await host.DisposeAsync().ConfigureAwait(false);
             }
             return 0;
+        }
+
+        // ============================================================
+        // 配置目录解析(共享 helper)
+        // ============================================================
+
+        /// <summary>
+        /// 解析配置目录,优先级:
+        ///   1) <c>CLAWCODE_CONFIG_DIR</c> 环境变量(非空时直接用,生产 + 测试都靠它隔离)
+        ///   2) 否则 <c>%UserProfile%/.clawcode</c> / <c>$HOME/.clawcode</c>(原行为)
+        /// 同时返回解析后的 userProfile:被 env 覆盖时仍以 system <see cref="Environment.SpecialFolder.UserProfile"/>
+        /// 为准(<c>userProfile</c> 给 SkillScanner 定位 ~/.clawcode/skills / ~/.agents/skills 用);
+        /// 测试场景下也通常希望 skill 扫描沿用系统路径,不属于"配置重定向"语义。
+        ///
+        /// 为什么需要这个 helper:Windows 下 <c>USERPROFILE</c> env 写入子进程不可靠
+        /// (.NET 一旦 cache 了 user profile 目录就不重读),而 <see cref="ConfigurationBootstrapper.Load"/>
+        /// 完全靠传入的 <c>configDir</c> 决定 appsettings.json 路径。TUI + IPC 入口都要走同一个解析,
+        /// 测试只需要设一次 env var。
+        /// </summary>
+        internal static (string UserProfile, string ConfigDir) ResolveConfigPaths()
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var configDir = Environment.GetEnvironmentVariable("CLAWCODE_CONFIG_DIR");
+            if (string.IsNullOrWhiteSpace(configDir))
+            {
+                configDir = Path.Combine(userProfile, ".clawcode");
+            }
+            return (userProfile, configDir);
         }
     }
 }
