@@ -275,13 +275,26 @@ namespace ClawCode.Agents
             return new ClawCode(finalAgent, agentConfig, _trace, _approvalCallback, summarization, BuildCompactionStrategy(summarization, maxTokens), _permissions, todoStore: _todoStore);
         }
 
-        // Phase Z:判断工具集里有没有"需要审批的工具"(Bash/PowerShell/RunScript/Write/Edit/NotebookEdit + 调度类 CronCreate/Monitor/ScheduleWakeup)
-        //   Phase 4 增项:把"会修改外部状态"的调度类工具也纳入审批白名单 —— CronCreate 落本地调度任务持久化,
-        //   Monitor 启动长驻后台进程(等同于后台 bash),ScheduleWakeup 写入 wakeup 时间表。CronDelete/CronList 不进
-        //   (前者删本地状态,后者只读)—— 参照 SubagentStop 不进白名单的同款决策。
+        // Phase 7.1:判断工具集里有没有"需要审批的工具"
+        //   当前集合 = 真正会"启动外部副作用"的工具:
+        //     Bash / PowerShell / RunScript(执行 shell)
+        //     Write / Edit / NotebookEdit(落盘文件)
+        //     Monitor(等同 Bash 长跑版 —— 启动长驻后台进程)
+        //   Phase 4 时期 CronCreate / ScheduleWakeup 也在集合里,
+        //   Phase 7.1 移除 —— 它们的语义只是元数据操作(增删改查调度表 / 排 wakeup),
+        //   不立即产生外部副作用,且默认 appsettings.json 的 Scheduling.Allow 已包含
+        //     "CronCreate(*)" / "CronDelete(*)" / "CronList(*)" / "ScheduleWakeup(*)"
+        //   这 4 条通配规则,工具内部 policy hook 会直接放行,根本不会到 ToolApprovalAgent 这一层。
+        //   只 Monitor 需要走审批 —— 因为它启动后台进程,跟 Bash 等价。
         //   注意:Monitor 工具本身会被 HasApprovalRequiredTools 纳入,但其内部 "mon-xxxxxx" 轮询路径(polling branch)
         //   在 ToolApprovalAgent 这一层就会被本类的 EvaluateForTool fast-path 放行(见 IsLikelyMonitorPollId 分支),
         //   不会把 "mon-XXXXXX" 当成 shell command 抽出来走 policy —— 也不会弹审批请求。
+        //   移除这 4 个工具后,如果用户只挂 CronCreate/CronDelete/CronList/ScheduleWakeup
+        //   (不含 Monitor / Bash / Write / Edit 等),HasApprovalRequiredTools 返 false
+        //   -> 不挂 ToolApprovalAgent -> 工具内部 policy hook 仍然是唯一拦截层 —— 跟 Phase 7
+        //   默认配置一致(Scheduling.Allow 全开 = 不弹审批)。
+        //   决策依据:对齐 Claude Code UX —— cron 类操作不审批,只对执行副作用的工具审批。
+        //   用户可在 appsettings.json 的 Scheduling.Deny 显式禁用特定工具。
         //   有任何一个才挂 ToolApprovalAgent —— 没有的话(纯只读 subagent)挂了也是空跑
         private static bool HasApprovalRequiredTools(IReadOnlyList<AIFunction> tools)
         {
@@ -298,23 +311,29 @@ namespace ClawCode.Agents
         private static readonly HashSet<string> s_approvalRequiredToolNames = new(StringComparer.Ordinal)
         {
             "Bash", "PowerShell", "RunScript", "Write", "Edit", "NotebookEdit",
-            // Phase 4:调度类工具(会修改外部状态)
-            "CronCreate", "Monitor", "ScheduleWakeup",
+            // Phase 7.1:对齐 Claude Code 调度权限默认 —— 调度管理操作(增删改查 + wakeup)默认免审批,
+            //   只有 Monitor(等同 Bash 长跑版)需要审批。
+            //   决策:LLM 创建 cron / 列出 cron / 删 cron / 排 wakeup 都是元数据操作,
+            //   不立即产生外部副作用,且 LLM 已经在持续对话里拥有上下文;反复审批会阻塞流程。
+            //   用户可以在 appsettings.json 的 Scheduling.Deny 里显式禁用特定工具。
+            "Monitor",
         };
 
-        // Phase Z:把可执行命令的工具(Bash / PowerShell / Write / Edit / RunScript / NotebookEdit + 调度类)包成 ApprovalRequiredAIFunction
+        // Phase 7.1:把可执行命令的工具(Bash / PowerShell / Write / Edit / RunScript / NotebookEdit + Monitor)包成 ApprovalRequiredAIFunction
         //   只包"会修改外部状态"的工具 —— Read/Glob/Grep/Explore/AskUserQuestion/PushNotification/Web*
         //   是只读 / 用户交互,默认不审批(用户可以在 ToolApprovalAgent 的 AutoApprovalRules 显式放行)
-        //   Phase 4:同 s_approvalRequiredToolNames 同步追加 CronCreate/Monitor/ScheduleWakeup —— 两边必须保持一致
+        //   Phase 7.1:同 s_approvalRequiredToolNames 同步移除 CronCreate/ScheduleWakeup —— 两边必须保持一致
         //     否则 HasApprovalRequiredTools 判定 true 但 WrapApprovalRequiredTools 不包,会出现
         //     "挂了 ToolApprovalAgent 但没有 ApprovalRequiredAIFunction" 的伪审批(走 Ask fallback 不出审批请求)
+        //   CronCreate/CronDelete/CronList/ScheduleWakeup 由工具内部 policy hook(配合默认 Scheduling.Allow 规则)拦截,
+        //     不再走 ToolApprovalAgent 这一层。
         //   公开类型 ctor(AIFunction inner),MEAI 10.7 / MAF 1.13 验证过
         private static IEnumerable<AIFunction> WrapApprovalRequiredTools(IReadOnlyList<AIFunction> source)
         {
             var requiresApproval = new HashSet<string>(StringComparer.Ordinal)
             {
                 "Bash", "PowerShell", "RunScript", "Write", "Edit", "NotebookEdit",
-                "CronCreate", "Monitor", "ScheduleWakeup",
+                "Monitor",
             };
             foreach (var tool in source)
             {
@@ -356,10 +375,12 @@ namespace ClawCode.Agents
         {
             // 工具参数可能是 IDictionary<string, object?> 或 AIFunctionArguments 等多种形态
             //   统一抽成 (key, value-string) 列表,policy.Ask/Deny 走 Ask fallback
-            //   Phase 4:调度类工具追加 argKey —— CronCreate 抽 cron 表达式,Monitor 抽 command
-            //     (长驻命令内容判断),ScheduleWakeup 抽 when 时间串。注意:这些都是"参数字符串"语义,
-            //     不走 Bash/Edit 那种 workspace 目录判断(cron/when 是纯时间或长驻进程标识),所以
-            //     ConfigurablePermissionPolicy 那边的 workspace 约束不动 —— 抽出来直接送 policy.Evaluate。
+            //   当前集合:Bash/PowerShell/RunScript(抽 command)/Write/Edit(抽 path)/NotebookEdit(抽 notebook_path)/Monitor(抽 command)
+            //   Phase 7.1 移除 CronCreate / ScheduleWakeup —— 它们已经不在 s_approvalRequiredToolNames,
+            //     WrapApprovalRequiredTools 不会再把它们包成 ApprovalRequiredAIFunction,
+            //     EvaluateForTool 也就不会被 ToolApprovalAgent 调到。
+            //     工具内部 policy hook(CronCreateTool/ScheduleWakeupTool 构造器接收 ICommandPermissionPolicy)
+            //     仍然是唯一拦截层,配合默认 Scheduling.Allow 通配规则自动放行。
             //
             // Phase 4 fast-path:Monitor 工具的轮询路径。
             //   LLM 在 Monitor 启动后会反复以 Monitor(command="mon-xxxxxx") 调用同一轮询,每次都到
@@ -384,10 +405,10 @@ namespace ClawCode.Agents
                 "Bash" or "PowerShell" or "RunScript" => "command",
                 "Write" or "Edit" => "path",
                 "NotebookEdit" => "notebook_path",
-                // Phase 4 调度类
-                "CronCreate" => "cron",
+                // Phase 7.1:Monitor 等同 Bash 长跑版 —— 仍走审批 + 抽 command
                 "Monitor" => "command",
-                "ScheduleWakeup" => "when",
+                // Phase 7.1 移除 CronCreate / ScheduleWakeup —— 它们不再走 ToolApprovalAgent,
+                //   拦截下沉到工具内部 policy hook(配合默认 Scheduling.Allow 规则自动放行)
                 _ => null,
             };
             if (argKey is null)

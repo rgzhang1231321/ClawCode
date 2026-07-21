@@ -2,6 +2,7 @@ using ClawCode.Core.Interfaces;
 using ClawCode.Core.Models;
 using ClawCode.Core.Memory;
 using ClawCode.Agents;
+using ClawCode.Agents.Tools;
 using ClawCode.Tests.TestHelpers;
 using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Compaction;
@@ -520,5 +521,156 @@ namespace ClawCode.Tests.Agents
             return field!.GetValue(agent) as CompactionStrategy;
         }
 #pragma warning restore MAAI001
+
+        // ============== Phase 7.1:调度权限默认对齐 Claude Code ==============
+
+        [Fact]
+        public void Phase71_SchedulingApprovalRequiredTools_含Monitor不含CronCreate()
+        {
+            // Phase 7.1 契约:s_approvalRequiredToolNames = 真正会"启动外部副作用"的工具集,
+            //   调度管理工具(CronCreate / ScheduleWakeup)已移除,只保留 Monitor(等同 Bash 长跑版)
+            //   通过反射读 private static 字段(不暴露 InternalsVisibleTo,保持封装)
+            var field = typeof(AgentFactory).GetField(
+                "s_approvalRequiredToolNames",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(field);
+            var set = field!.GetValue(null) as System.Collections.IEnumerable;
+            Assert.NotNull(set);
+            var names = new List<string>();
+            foreach (var item in set!)
+            {
+                names.Add((string)item);
+            }
+            // 核心 7 个工具仍在(执行副作用 + 落盘 + 长跑)
+            Assert.Contains("Bash", names);
+            Assert.Contains("PowerShell", names);
+            Assert.Contains("RunScript", names);
+            Assert.Contains("Write", names);
+            Assert.Contains("Edit", names);
+            Assert.Contains("NotebookEdit", names);
+            Assert.Contains("Monitor", names);
+        }
+
+        [Fact]
+        public void Phase71_SchedulingApprovalRequiredTools_不含CronCreate也不含ScheduleWakeup()
+        {
+            // Phase 7.1 反向契约:调度管理工具不再需要 ToolApprovalAgent 拦截 —— 默认 Scheduling.Allow 通配规则已自动放行
+            var field = typeof(AgentFactory).GetField(
+                "s_approvalRequiredToolNames",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(field);
+            var set = field!.GetValue(null) as System.Collections.IEnumerable;
+            Assert.NotNull(set);
+            var names = new List<string>();
+            foreach (var item in set!)
+            {
+                names.Add((string)item);
+            }
+            Assert.DoesNotContain("CronCreate", names);
+            Assert.DoesNotContain("ScheduleWakeup", names);
+        }
+
+        [Fact]
+        public async Task Phase71_WrapApprovalRequiredTools_CronCreate_透传不包ApprovalRequired()
+        {
+            // Phase 7.1 关键契约:CronCreate 工具不会被 WrapApprovalRequiredTools 包成 ApprovalRequiredAIFunction
+            //   验证方法:把 name="CronCreate" 的 fake tool 塞进 AgentConfig.Tools,
+            //   调 AgentFactory.Create 时传入 _permissions(否则 Create 不挂 ToolApprovalAgent 也不调 WrapApprovalRequiredTools)
+            //   然后从 FakeChatClient.Calls[0].Options.Tools 里取出第一个工具,断言它的类型不是 ApprovalRequiredAIFunction
+            //
+            //   这里要求 WrapApprovalRequiredTools 是 private static,无法直接调,所以走 Create 全链路间接验证
+            //
+            //   说明:ApprovalRequiredAIFunction 是 Microsoft.Extensions.AI 的类型,
+            //   通过 ReflectionTypeLoadException / Type.GetType("Microsoft.Extensions.AI.ApprovalRequiredAIFunction")
+            //   不一定拿得到(因为该类型可能不公开),所以这里用"包过的工具应该改变类型"对比:
+            //   fakeCronCreate.GetType() 应等于 fakeCronCreate 本身(透传),包过的不等于(变成 ApprovalRequiredAIFunction)
+            //
+            //   简化做法:直接断言返回的 tool 类型名不包含 "ApprovalRequired"
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "hi")
+                }
+            };
+            AIFunction fakeCronCreate = AIFunctionFactory.Create(
+                () => "ok",
+                "CronCreate",
+                "fake cron create");
+            var permissions = new StubPolicy(CommandDecision.Allow("test"));  // 任意非空 policy,让 Create 走 WrapApprovalRequiredTools 分支
+            var factory = new AgentFactory(
+                chat,
+                new FakeFrameworkTrace(),
+                new FakeApprovalCallback(),
+                includeDetailedErrors: false,
+                permissions: permissions);
+            var config = new AgentConfig
+            {
+                Id = AgentId.New(),
+                Tools = new[] { fakeCronCreate }
+            };
+
+            await using var agent = factory.Create(config);
+
+            await foreach (var chunk in agent.SendAsync("test", CancellationToken.None))
+            {
+                if (chunk is AgentStreamChunk.TurnComplete) break;
+            }
+
+            Assert.NotEmpty(chat.Calls);
+            var tools = chat.Calls[0].Options?.Tools;
+            Assert.NotNull(tools);
+            Assert.Single(tools!);
+            // 透传:CronCreate 类型名不含 "ApprovalRequired"
+            Assert.DoesNotContain("ApprovalRequired", tools![0].GetType().Name);
+            // 透传后 Name 仍为 "CronCreate"
+            Assert.Equal("CronCreate", tools![0].Name);
+        }
+
+        [Fact]
+        public async Task Phase71_WrapApprovalRequiredTools_Monitor_包成ApprovalRequired()
+        {
+            // Phase 7.1 关键契约:Monitor 仍走审批 —— 会被 WrapApprovalRequiredTools 包成 ApprovalRequiredAIFunction
+            //   验证方法同上,只是塞 name="Monitor" 的 fake tool,断言返回的 tool 类型名包含 "ApprovalRequired"
+            var chat = new FakeChatClient
+            {
+                NextStreamingUpdates = new List<ChatResponseUpdate>
+                {
+                    new(ChatRole.Assistant, "hi")
+                }
+            };
+            AIFunction fakeMonitor = AIFunctionFactory.Create(
+                () => "ok",
+                "Monitor",
+                "fake monitor");
+            var permissions = new StubPolicy(CommandDecision.Allow("test"));
+            var factory = new AgentFactory(
+                chat,
+                new FakeFrameworkTrace(),
+                new FakeApprovalCallback(),
+                includeDetailedErrors: false,
+                permissions: permissions);
+            var config = new AgentConfig
+            {
+                Id = AgentId.New(),
+                Tools = new[] { fakeMonitor }
+            };
+
+            await using var agent = factory.Create(config);
+
+            await foreach (var chunk in agent.SendAsync("test", CancellationToken.None))
+            {
+                if (chunk is AgentStreamChunk.TurnComplete) break;
+            }
+
+            Assert.NotEmpty(chat.Calls);
+            var tools = chat.Calls[0].Options?.Tools;
+            Assert.NotNull(tools);
+            Assert.Single(tools!);
+            // 包装后类型名应包含 "ApprovalRequired"
+            Assert.Contains("ApprovalRequired", tools![0].GetType().Name);
+            // Name 保持 "Monitor"
+            Assert.Equal("Monitor", tools![0].Name);
+        }
     }
 }
