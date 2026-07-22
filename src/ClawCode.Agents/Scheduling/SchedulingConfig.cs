@@ -15,6 +15,12 @@ public sealed record SchedulingConfig
     public bool PersistJobs { get; init; } = true;
     // CronPersistFile:留空 -> ~/.clawcode/cron-jobs.json(由装配层 AgentHost 解析)
     public string CronPersistFile { get; init; } = "";
+    // Phase 15:WakeupPersistFile:留空 -> ~/.clawcode/wakeup-jobs.json
+    //   wakeup fire 后自动删(语义:已 fire 的不再持久化),所以重启用 fire-on-load 补触发
+    public string WakeupPersistFile { get; init; } = "";
+    // Phase 15:MonitorPersistFile:留空 -> ~/.clawcode/monitor-jobs.json
+    //   只持久化元数据,Process/RunTask/Cts 重启后不恢复(详见 plan Phase 15)
+    public string MonitorPersistFile { get; init; } = "";
     // DefaultTimezone:项目级默认时区(IANA id)。LLM 建 cron/wakeup 未显式指定 timezone 时,
     //   调度按此时区解释表达式(而非 UTC 或系统本地时区)。默认北京时间 Asia/Shanghai(UTC+8)。
     //   job.Timezone 留空 -> fallback 到本字段;显式指定则用 job 自己的。

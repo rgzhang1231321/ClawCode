@@ -332,12 +332,25 @@ namespace ClawCode.Host
             var schedulingConfig = appConfig.Scheduling;
             if (schedulingConfig.Enabled)
             {
-                // 持久化文件路径解析:留空 → 默认 ~/.clawcode/cron-jobs.json
+                // 持久化文件路径解析:留空 → 默认 ~/.clawcode/{cron,wakeup,monitor}-jobs.json
                 var cronPersistPath = string.IsNullOrWhiteSpace(schedulingConfig.CronPersistFile)
                     ? Path.Combine(configDir, "cron-jobs.json")
                     : schedulingConfig.CronPersistFile;
+                // Phase 15:wakeup / monitor 持久化路径(同模式,跟 cron 共用 PersistJobs 开关)
+                var wakeupPersistPath = string.IsNullOrWhiteSpace(schedulingConfig.WakeupPersistFile)
+                    ? Path.Combine(configDir, "wakeup-jobs.json")
+                    : schedulingConfig.WakeupPersistFile;
+                var monitorPersistPath = string.IsNullOrWhiteSpace(schedulingConfig.MonitorPersistFile)
+                    ? Path.Combine(configDir, "monitor-jobs.json")
+                    : schedulingConfig.MonitorPersistFile;
                 CronPersistenceStore? cronPersistence = schedulingConfig.PersistJobs
                     ? new CronPersistenceStore(cronPersistPath, schedulingConfig.DefaultTimezone)
+                    : null;
+                WakeupPersistenceStore? wakeupPersistence = schedulingConfig.PersistJobs
+                    ? new WakeupPersistenceStore(wakeupPersistPath)
+                    : null;
+                MonitorPersistenceStore? monitorPersistence = schedulingConfig.PersistJobs
+                    ? new MonitorPersistenceStore(monitorPersistPath)
                     : null;
 
                 // Phase 5 阶段用 NullAgentInjector —— fire-and-forget 兜底,不真正注入到 ChatLoop。
@@ -347,7 +360,9 @@ namespace ClawCode.Host
                     config: schedulingConfig,
                     injector: null,            // 内部 default 到 NullAgentInjector.Instance
                     trace: trace,
-                    persistence: cronPersistence);
+                    persistence: cronPersistence,
+                    wakeupPersistence: wakeupPersistence,
+                    monitorPersistence: monitorPersistence);
 
                 try
                 {

@@ -21,6 +21,9 @@ public sealed class SchedulingRegistry : IAsyncDisposable
     private IAgentInjector _injector;
     private readonly IFrameworkTrace? _trace;
     private readonly CronPersistenceStore? _persistence;
+    // Phase 15:wakeup / monitor 持久化 -- 可选,null 时不持久化,跟 cron store 一致
+    private readonly WakeupPersistenceStore? _wakeupPersistence;
+    private readonly MonitorPersistenceStore? _monitorPersistence;
 
     private readonly ConcurrentDictionary<string, CronJob> _cronJobs = new();
     private readonly ConcurrentDictionary<string, WakeupJob> _wakeups = new();
@@ -39,12 +42,16 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         SchedulingConfig config,
         IAgentInjector? injector = null,
         IFrameworkTrace? trace = null,
-        CronPersistenceStore? persistence = null)
+        CronPersistenceStore? persistence = null,
+        WakeupPersistenceStore? wakeupPersistence = null,
+        MonitorPersistenceStore? monitorPersistence = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _injector = injector ?? NullAgentInjector.Instance;
         _trace = trace;
         _persistence = persistence;
+        _wakeupPersistence = wakeupPersistence;
+        _monitorPersistence = monitorPersistence;
         _tickTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
     }
 
@@ -251,6 +258,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             return false;
         }
         id = newId;
+        // Phase 15:异步持久化(fire-and-forget)
+        _ = _wakeupPersistence?.SaveAsync(_wakeups.Values);
         PublishSchedulingDecision(
             decision: "scheduling.wakeup.add",
             context: $"fireAt={fireAt:O} prompt={Truncate(prompt, 40)}",
@@ -270,6 +279,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             return false;
         }
         error = null;
+        // Phase 15:持久化更新
+        _ = _wakeupPersistence?.SaveAsync(_wakeups.Values);
         PublishSchedulingDecision(
             decision: "scheduling.wakeup.remove",
             context: $"id={id}",
@@ -316,6 +327,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
                 outcome: $"id-conflict id={job.Id}");
             return false;
         }
+        // Phase 15:持久化新 monitor
+        _ = _monitorPersistence?.SaveAsync(_monitors.Values);
         PublishSchedulingDecision(
             decision: "scheduling.monitor.add",
             context: $"command={Truncate(job.Command, 60)} pattern={job.Pattern ?? "(none)"} bg={job.Background}",
@@ -390,6 +403,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         // 顺序参照 SubagentTaskRegistry.DisposeAllAsync
         try { job.Cts.Cancel(); } catch (ObjectDisposedException) { }
         try { job.Dispose(); } catch (ObjectDisposedException) { }
+        // Phase 15:持久化更新
+        _ = _monitorPersistence?.SaveAsync(_monitors.Values);
         PublishSchedulingDecision(
             decision: "scheduling.monitor.remove",
             context: $"id={id}",
@@ -434,11 +449,37 @@ public sealed class SchedulingRegistry : IAsyncDisposable
 
     public async Task LoadAsync(CancellationToken ct = default)
     {
-        if (_persistence is null) return;
-        var jobs = await _persistence.LoadAsync(ct).ConfigureAwait(false);
-        foreach (var job in jobs)
+        // Phase 15:三路持久化并行加载(cron / wakeup / monitor 互不依赖,可并发)
+        //   任一失败不阻断其他(各自 try/catch 兜底返空),降级继续跑
+        var cronTask = _persistence?.LoadAsync(ct) ?? Task.FromResult<IReadOnlyList<CronJob>>(Array.Empty<CronJob>());
+        var wakeupTask = _wakeupPersistence?.LoadAsync(ct) ?? Task.FromResult<IReadOnlyList<WakeupJob>>(Array.Empty<WakeupJob>());
+        var monitorTask = _monitorPersistence?.LoadAsync(ct) ?? Task.FromResult<IReadOnlyList<MonitorJob>>(Array.Empty<MonitorJob>());
+
+        // 并发等 + 各自降级处理(失败不挂 LoadAsync)
+        var crons = await SafeLoadAsync("cron", cronTask).ConfigureAwait(false);
+        var wakeups = await SafeLoadAsync("wakeup", wakeupTask).ConfigureAwait(false);
+        var monitors = await SafeLoadAsync("monitor", monitorTask).ConfigureAwait(false);
+
+        foreach (var job in crons) _cronJobs[job.Id] = job;
+        foreach (var job in wakeups) _wakeups[job.Id] = job;
+        foreach (var job in monitors)
         {
-            _cronJobs[job.Id] = job;
+            // Phase 15:加载回来的 monitor 是历史记录(Process/RunTask/Cts 已不存在),
+            //   TryAdd 不会失败(空 registry 加载阶段),直接 Put 不走 AddMonitor 的 trace
+            _monitors[job.Id] = job;
+        }
+    }
+
+    private static async Task<IReadOnlyList<T>> SafeLoadAsync<T>(string kind, Task<IReadOnlyList<T>> task)
+    {
+        try
+        {
+            return await task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Scheduling] {kind} 加载失败,降级到空: {ex.Message}");
+            return Array.Empty<T>();
         }
     }
 
@@ -563,6 +604,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
                 if (_monitors.TryRemove(mon.Id, out _))
                 {
                     try { mon.Dispose(); } catch (ObjectDisposedException) { }
+                    // Phase 15:清理时也存盘,避免离 session 期间文件状态陈旧
+                    _ = _monitorPersistence?.SaveAsync(_monitors.Values);
                 }
             }
         }
@@ -601,6 +644,17 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         {
             await _persistence.SaveAsync(_cronJobs.Values).ConfigureAwait(false);
             _persistence.Dispose();
+        }
+        // Phase 15:wakeup + monitor 持久化 -- shutdown 落盘 + 释放 store
+        if (_wakeupPersistence is not null)
+        {
+            await _wakeupPersistence.SaveAsync(_wakeups.Values).ConfigureAwait(false);
+            _wakeupPersistence.Dispose();
+        }
+        if (_monitorPersistence is not null)
+        {
+            await _monitorPersistence.SaveAsync(_monitors.Values).ConfigureAwait(false);
+            _monitorPersistence.Dispose();
         }
     }
 
