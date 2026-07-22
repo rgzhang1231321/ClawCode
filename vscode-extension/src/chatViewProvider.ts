@@ -33,6 +33,7 @@ import {
     ResultEvent,
     ErrorEvent,
     SendRequest,
+    WakeupEvent,
 } from './protocol';
 import {
     ApprovalCardData,
@@ -48,6 +49,10 @@ import {
     prepareDiffPreview,
 } from './diffPreview';
 import { extractEditorContext, formatContextStatus, validateSelectionForSend } from './editorContext';
+import {
+    WAKEUP_NOTIFICATION_TIMEOUT_MS,
+    truncateForNotification,
+} from './wakeupNotification';
 
 /** webview <-> extension host 的消息协议(纯 JSON,通过 postMessage 传递)。 */
 export type WebviewInbound =
@@ -68,7 +73,8 @@ export type WebviewOutbound =
     | { kind: 'approval_card'; card: ApprovalCardData }              // Phase 5:展示审批卡片
     | { kind: 'tool_call_card'; card: ToolCallCardData }             // Phase 5:展示工具调用卡片(独立于 chunk 透传)
     | { kind: 'approval_resolved'; requestId: string; outcome: 'approved' | 'denied' | 'error'; message?: string }  // Phase 5:审批结果通知
-    | { kind: 'context_status'; text: string; selectionText?: string };  // Phase 6:编辑器上下文状态条(轻量提示)
+    | { kind: 'context_status'; text: string; selectionText?: string }  // Phase 6:编辑器上下文状态条(轻量提示)
+    | { kind: 'wakeup_event'; evt: WakeupEvent };                    // Phase 11:调度子系统 wakeup 通知(非侵入 banner)
 
 /**
  * WebviewViewProvider 实现 -- 注册到 vscode 的 viewsContainers.activitybar。
@@ -104,6 +110,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.process.removeAllListeners('result');
             this.process.removeAllListeners('error');
             this.process.removeAllListeners('stderr');
+            // Phase 11:解绑 wakeupEvent(对齐已有 removeAllListeners 模式)
+            this.process.removeAllListeners('wakeupEvent');
         }
         this.process = proc;
         // 订阅事件 -> 转发给 webview
@@ -114,6 +122,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         proc.on('result', (result) => this.handleResult(result));
         proc.on('error', (error) => this.postMessage({ kind: 'error', error }));
         proc.on('stderr', (line) => this.postMessage({ kind: 'stderr', line }));
+        // Phase 11:wakeup_event 走专门处理器 -- post banner + 弹系统通知
+        proc.on('wakeupEvent', (evt) => this.handleWakeupEvent(evt));
     }
 
     /**
@@ -180,6 +190,64 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 });
             }
         }
+    }
+
+    /**
+     * Phase 11:处理 wakeup_event -- 调度子系统 cron / wakeup 到期的 fire-and-forget 通知。
+     *
+     * 行为(方案 A,不对协议层做任何修改):
+     *   1. post 给 webview,渲染一条非侵入 banner(⏰ / 🔥 header + prompt 预览)
+     *   2. 弹 vscode.window.showInformationMessage 通知用户
+     *      - 按钮 "发送到 Chat" -> 调现有 sendMessage(prompt) 走 send 路径
+     *      - 按钮 "忽略" -> 静默丢弃(不 enqueue)
+     *      - 30s 超时或关闭通知 -> 视为忽略
+     *
+     * 反模式:
+     *   - 不自动 enqueue(用户必须主动点"发送到 Chat")
+     *   - 不显示完整 prompt(>100 字截断)
+     *   - 不让通知弹窗被快速 fire 淹没(30s timeout 兜底)
+     *
+     * 通知只 post 给 webview,不阻塞 handleResult 等其他流程。
+     */
+    private handleWakeupEvent(evt: WakeupEvent): void {
+        // 1) 推给 webview 渲染 banner(非侵入,append 后不抢焦点)
+        this.postMessage({ kind: 'wakeup_event', evt });
+        // 2) 弹系统通知 + 等待用户决策(30s 超时兜底)
+        void this.promptWakeupUser(evt);
+    }
+
+    /**
+     * 弹系统通知 -- 30s 超时视为忽略。
+     * "发送到 Chat" -> 调 sendMessage(走 send 路径,自动注入 active editor context);
+     * "忽略" / 超时 / 关闭通知 -> 静默返回。
+     */
+    private async promptWakeupUser(evt: WakeupEvent): Promise<void> {
+        // 通知文案:kind 决定 icon + 前缀;prompt 截断到 100 字符(防通知溢出)
+        const icon = evt.kind === 'cron' ? '🔥' : '⏰';
+        const prefix = evt.kind === 'cron' ? '定时任务' : '唤醒任务';
+        const preview = truncateForNotification(evt.prompt, 100);
+        const message = `${icon} ${prefix}: ${preview}`;
+
+        // showInformationMessage 返回 Thenable<string | undefined>;
+        // undefined 表示关闭通知 / 超时 / dismiss。
+        // 这里用 Promise.race 套 30s 超时(避免通知挂起等待用户点按钮)
+        const buttonPromise = vscode.window.showInformationMessage(
+            message,
+            { modal: false },
+            '发送到 Chat',
+            '忽略',
+        );
+        const timeoutPromise = new Promise<undefined>((resolve) => {
+            const timer = setTimeout(() => resolve(undefined), WAKEUP_NOTIFICATION_TIMEOUT_MS);
+            // 不阻塞进程退出
+            if (typeof timer.unref === 'function') timer.unref();
+        });
+        const choice = await Promise.race([buttonPromise, timeoutPromise]);
+        if (choice === '发送到 Chat') {
+            // 走现有 sendMessage -- 自动注入 active editor context,与用户主动 send 一致
+            await this.sendMessage(evt.prompt);
+        }
+        // 忽略 / 超时 / 关闭 -> 静默返回(不 enqueue)
     }
 
     /** resolveWebviewView:VSCode 调用,首次展示 webview 时触发。 */
@@ -613,3 +681,10 @@ function generateNonce(): string {
 
 /** Re-export 让 extension.ts 不用单独导 protocol。 */
 export type { IpcEvent };
+
+// Re-export Phase 11 纯逻辑(让测试 / extension.ts 能从 chatViewProvider 入口取,
+// 实现仍在 src/wakeupNotification.ts -- 不依赖 vscode,可纯 Node 测试)。
+export {
+    WAKEUP_NOTIFICATION_TIMEOUT_MS,
+    truncateForNotification,
+} from './wakeupNotification';

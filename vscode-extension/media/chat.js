@@ -19,6 +19,7 @@
  *   - tool_call_card -> Phase 5:展示工具调用卡片(独立于 chunk.tool_call 透传)
  *   - approval_resolved -> Phase 5:更新审批卡片状态(已批准/已拒绝/错误)
  *   - state -> 更新状态条
+ *   - wakeup_event -> Phase 11:渲染非侵入 banner(⏰ / 🔥 header + prompt 预览,不抢焦点)
  *
  * 状态机(approval_card):
  *   pending -> 用户点按钮 -> 本地乐观更新(禁用按钮 + 显示"已批准"/"已拒绝")
@@ -134,6 +135,10 @@ window.addEventListener('message', (event) => {
             break;
         case 'context_status':
             onContextStatus(msg.text, msg.selectionText);
+            break;
+        case 'wakeup_event':
+            // Phase 11:渲染非侵入 banner(⏰ / 🔥 + prompt 预览,不抢焦点,不阻塞)
+            onWakeupBanner(msg.evt);
             break;
         default:
             console.warn('[ClawCode chat.js] unknown message:', msg);
@@ -480,6 +485,70 @@ function onApprovalResolved(requestId, outcome, message) {
         const label = outcome === 'approved' ? '已批准' : '已拒绝';
         updateApprovalCardUi(requestId, outcome, label);
     }
+}
+
+// ============================================================
+// Phase 11:wakeup_event banner 渲染(非侵入,跟 TUI ⏰ 横幅对齐)
+// ============================================================
+
+/**
+ * Phase 11:渲染 wakeup_event 通知 banner -- append 到 #messages,不抢焦点。
+ *
+ * 设计原则(对齐方案 A):
+ *   - 非交互:不显示按钮(操作走 vscode 系统通知 + host sendMessage)
+ *   - 视觉区分:kind=cron 用 🔥,kind=wakeup 用 ⏰,CSS 用不同边框色
+ *   - 截断:prompt 超过 100 字显示省略号
+ *   - 兜底:kind 未知时按 wakeup 处理(蓝色),不抛错
+ *   - 跟 TUI ⏰ 横幅对齐 -- 用户跨插件行为一致
+ */
+function onWakeupBanner(evt) {
+    if (!evt || typeof evt !== 'object') return;
+    // 字段兜底:host 端已校验,这里再做一道防御
+    const prompt = typeof evt.prompt === 'string' ? evt.prompt : '';
+    const sourceId = typeof evt.sourceId === 'string' ? evt.sourceId : '';
+    const kind = (typeof evt.kind === 'string' ? evt.kind : 'wakeup');
+    // 容器 -- 非交互 banner,无按钮、无 hover 效果
+    const banner = document.createElement('div');
+    banner.className = 'wakeup-banner';
+    banner.dataset.kind = kind;       // CSS 用 [data-kind="..."] 区分颜色
+    banner.dataset.sourceId = sourceId;  // 调试 / 单元测试用
+    // header:icon + 类型 + sourceId(短后缀)
+    const header = document.createElement('div');
+    header.className = 'wakeup-banner-header';
+    const icon = document.createElement('span');
+    icon.className = 'wakeup-banner-icon';
+    icon.textContent = kind === 'cron' ? '🔥' : '⏰';
+    const label = document.createElement('span');
+    label.className = 'wakeup-banner-label';
+    label.textContent = kind === 'cron' ? '定时任务' : '唤醒任务';
+    const idSpan = document.createElement('span');
+    idSpan.className = 'wakeup-banner-source';
+    // sourceId 形如 "cron-a1b2c3",只显示后缀 6 位(对齐 CLI 6 位 base36 约定)
+    idSpan.textContent = sourceId ? ` · ${shortenSourceId(sourceId)}` : '';
+    header.appendChild(icon);
+    header.appendChild(label);
+    header.appendChild(idSpan);
+    banner.appendChild(header);
+    // prompt 预览(>100 字截断 + 省略号;空 prompt 不渲染)
+    if (prompt) {
+        const preview = document.createElement('div');
+        preview.className = 'wakeup-banner-preview';
+        const MAX = 100;
+        preview.textContent = prompt.length > MAX
+            ? prompt.slice(0, MAX) + '…'
+            : prompt;
+        banner.appendChild(preview);
+    }
+    // append 到 #messages(非侵入,不抢焦点)
+    messagesEl.appendChild(banner);
+    scrollToBottom();
+}
+
+/** 从 sourceId 提取短后缀(cron-a1b2c3 -> a1b2c3),无 - 则原值。 */
+function shortenSourceId(sourceId) {
+    if (!sourceId) return '';
+    const idx = sourceId.lastIndexOf('-');
+    return idx >= 0 ? sourceId.slice(idx + 1) : sourceId;
 }
 
 // ============================================================

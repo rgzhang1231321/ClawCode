@@ -198,6 +198,15 @@ describe('decodeEvent', () => {
         assert.strictEqual(sessions.length, 1);
     });
 
+    it('解析 wakeup_event(全字段)', () => {
+        const evt = decodeEvent('{"type":"wakeup_event","prompt":"每周一早 9 点拉一下上周末的 git log 摘要","sourceId":"cron-a1b2c3","kind":"cron"}');
+        assert.strictEqual(evt.type, 'wakeup_event');
+        const w = evt as { prompt: string; sourceId: string; kind: string };
+        assert.strictEqual(w.prompt, '每周一早 9 点拉一下上周末的 git log 摘要');
+        assert.strictEqual(w.sourceId, 'cron-a1b2c3');
+        assert.strictEqual(w.kind, 'cron');
+    });
+
     it('坏 JSON -> ProtocolParseError', () => {
         assert.throws(() => decodeEvent('{not json'), ProtocolParseError);
     });
@@ -238,8 +247,8 @@ describe('isAckEvent / isKnownEventType / isKnownRequestType', () => {
         assert.strictEqual(isAckEvent(chunk), false);
     });
 
-    it('isKnownEventType: 9 个已知 + 未知', () => {
-        for (const t of ['hello_ack', 'chunk', 'trace', 'session_saved', 'sessions_listed', 'checkpoint_written', 'compacted', 'result', 'error']) {
+    it('isKnownEventType: 10 个已知 + 未知', () => {
+        for (const t of ['hello_ack', 'chunk', 'trace', 'session_saved', 'sessions_listed', 'checkpoint_written', 'compacted', 'result', 'error', 'wakeup_event']) {
             assert.ok(isKnownEventType(t), `应识别 ${t}`);
         }
         assert.ok(!isKnownEventType('made_up'));

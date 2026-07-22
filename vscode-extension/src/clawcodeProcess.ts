@@ -25,6 +25,7 @@ import {
     IpcEvent,
     IpcRequest,
     ResultEvent,
+    WakeupEvent,
 } from './protocol';
 import {
     decodeEvent,
@@ -61,6 +62,11 @@ export interface ClawCodeProcessEvents {
     error: (evt: ErrorEvent) => void;
     /** 收到其它类型事件(sessions_listed / session_saved / checkpoint_written / compacted)。 */
     misc: (evt: IpcEvent) => void;
+    /**
+     * Phase 11:收到 wakeup_event(调度子系统 cron / wakeup 到期的 fire-and-forget 通知)。
+     * 协议层不带 id,不要求 ack;插件侧自行决定是否 send 出对应 prompt(详见 docs §9)。
+     */
+    wakeupEvent: (evt: WakeupEvent) => void;
     /** stderr 一行(转发到 OutputChannel,不当作协议数据)。 */
     stderr: (line: string) => void;
     /** 协议解析失败(单行 JSON 解析失败或 type 未知)。 */
@@ -364,6 +370,13 @@ export class ClawCodeProcess extends EventEmitter {
             case 'compacted':
                 this.emit('misc', evt);
                 break;
+            case 'wakeup_event': {
+                // Phase 11:调度子系统 fire-and-forget 通知(详见 docs §9)。
+                // 不带 id,不要求 ack;由 chatViewProvider 自行决定弹窗 / send 路径。
+                // 字段(prompt / sourceId / kind)由 protocol.ts WakeupEvent 守卫。
+                this.emit('wakeupEvent', evt as WakeupEvent);
+                break;
+            }
             default:
                 // 类型守卫已穷举,这里不应该到达
                 this.log(`[unknown event] ${line}`);

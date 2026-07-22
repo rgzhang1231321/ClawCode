@@ -432,7 +432,13 @@ export function isResultEvent(evt: IpcEvent): evt is ResultEvent {
     return evt.type === 'result';
 }
 
-/** 是否为流式事件(无 id,直接转发给 webview)。 */
+/**
+ * 是否为流式事件(无 id,直接转发给 webview)。
+ *
+ * 注意:wakeup_event 虽然也无 id,但**不**是流式事件 -- 它是调度子系统的
+ * fire-and-forget 通知,语义上走"弹窗 + 用户决策"路径(详见 docs §9),
+ * 不应被当作 chunk / trace 之类的流式事件转发给 webview。
+ */
 export function isStreamEvent(evt: IpcEvent): evt is
     | HelloAckEvent
     | ChunkEvent
@@ -441,5 +447,5 @@ export function isStreamEvent(evt: IpcEvent): evt is
     | SessionsListedEvent
     | CheckpointWrittenEvent
     | CompactedEvent {
-    return evt.type !== 'result' && evt.type !== 'error';
+    return evt.type !== 'result' && evt.type !== 'error' && evt.type !== 'wakeup_event';
 }

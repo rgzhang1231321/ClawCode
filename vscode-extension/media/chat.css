@@ -401,3 +401,73 @@ html, body {
     color: var(--vscode-errorForeground, #f48771);
     font-style: italic;
 }
+
+/* ============================================================
+ * Phase 11:wakeup_event banner(非侵入,跟 TUI ⏰ 横幅对齐)
+ *
+ * 设计原则:
+ *   - block 风格,非交互(无 hover 效果、无按钮)
+ *   - 跟 .approval-card 用同样的 card 容器模式,但不参与审批状态机
+ *   - [data-kind="cron"] 用橙色(warning 色,定时任务强调)
+ *   - [data-kind="wakeup"] 用蓝色(info 色,唤醒任务轻量)
+ * ============================================================ */
+
+.wakeup-banner {
+    margin: 12px 0;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border-left: 3px solid var(--vscode-textLink-foreground, #3794ff);
+    background: var(--vscode-textBlockQuote-background, rgba(255,255,255,0.04));
+    /* 非交互:无 hover、无 cursor pointer */
+    word-wrap: break-word;
+    word-break: break-word;
+}
+
+/* kind=cron -> 橙色边框(定时任务强调色) */
+.wakeup-banner[data-kind="cron"] {
+    border-left-color: var(--vscode-editorWarning-foreground, #cca700);
+    background: var(--vscode-inputValidation-warningBackground, rgba(204, 167, 0, 0.08));
+}
+
+/* kind=wakeup -> 蓝色边框(唤醒任务轻量色,默认值,兼容未知 kind) */
+.wakeup-banner[data-kind="wakeup"] {
+    border-left-color: var(--vscode-textLink-foreground, #3794ff);
+    background: var(--vscode-inputValidation-infoBackground, rgba(0, 120, 212, 0.08));
+}
+
+.wakeup-banner-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 6px;
+    font-size: 0.9em;
+    font-weight: 600;
+    color: var(--vscode-foreground, #cccccc);
+}
+
+.wakeup-banner-icon {
+    font-size: 1.1em;
+    line-height: 1;
+}
+
+.wakeup-banner-label {
+    color: var(--vscode-foreground, #cccccc);
+}
+
+.wakeup-banner-source {
+    color: var(--vscode-descriptionForeground, rgba(204, 204, 204, 0.6));
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 0.9em;
+    font-weight: 400;
+    margin-left: auto;
+}
+
+.wakeup-banner-preview {
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 0.92em;
+    color: var(--vscode-foreground, #cccccc);
+    /* 截断逻辑:超长 prompt 走 host 端 truncation(>100 字 + …);这里只控制换行 */
+    white-space: pre-wrap;
+    word-break: break-all;
+    opacity: 0.95;
+}
