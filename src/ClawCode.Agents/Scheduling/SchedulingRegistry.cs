@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using System.Threading;
 using ClawCode.Core.Interfaces;
 using ClawCode.Core.Observability;
@@ -150,6 +151,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
 
         // 异步持久化(fire-and-forget)
         _ = _persistence?.SaveAsync(_cronJobs.Values);
+        // Phase 17:扫 prompt 看有没有 "Load skill X" 引用,有就发 trace
+        PublishSkillReferences("cron", newId, prompt);
         return true;
     }
 
@@ -264,6 +267,8 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             decision: "scheduling.wakeup.add",
             context: $"fireAt={fireAt:O} prompt={Truncate(prompt, 40)}",
             outcome: $"id={newId}");
+        // Phase 17:扫 prompt 看有没有 "Load skill X" 引用,有就发 trace
+        PublishSkillReferences("wakeup", newId, prompt);
         return true;
     }
 
@@ -740,6 +745,31 @@ public sealed class SchedulingRegistry : IAsyncDisposable
     private static readonly char[] s_base36 = "0123456789abcdefghijklmnopqrstuvwxyz".ToCharArray();
     private static readonly Random s_rng = new();
     private static readonly object s_rngLock = new();
+
+    // Phase 17:从 prompt 文本里抠出 "Load skill <name>" 引用 --
+    //   不校验 skill 是否真存在(LLM 调 LoadSkill 时会失败),只用于 trace 可观测性
+    //   匹配:大小写不敏感,允许中文/英文/数字/连字符/下划线
+    private static readonly Regex s_skillRefRegex = new(
+        @"\bLoad\s+skill\s+([A-Za-z0-9_.\-]+)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// Phase 17:从 prompt 里抠出所有 "Load skill X" 引用,逐个发 trace 事件
+    /// `scheduling.skill.reference`。命中不到时不发任何事件。
+    /// </summary>
+    private void PublishSkillReferences(string kind, string id, string prompt)
+    {
+        if (_trace is null || string.IsNullOrEmpty(prompt)) return;
+        var matches = s_skillRefRegex.Matches(prompt);
+        if (matches.Count == 0) return;
+        foreach (Match m in matches)
+        {
+            PublishSchedulingDecision(
+                decision: "scheduling.skill.reference",
+                context: $"kind={kind} id={id} skillName={m.Groups[1].Value}",
+                outcome: "referenced");
+        }
+    }
 
     private static string GenerateId(string prefix)
     {

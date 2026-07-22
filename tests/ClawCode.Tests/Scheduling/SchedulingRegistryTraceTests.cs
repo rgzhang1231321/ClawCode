@@ -334,8 +334,148 @@ public class SchedulingRegistryTraceTests
     }
 
     // ============================================================
-    // helpers
+    // 11) Phase 17: cron prompt 含 "Load skill X" 时发 skill.reference trace
     // ============================================================
+    [Fact]
+    public void TryAddCron_Prompt含LoadSkill引用_发SkillReferenceTrace()
+    {
+        using var tempFile = TempFile.Create();
+        var store = new CronPersistenceStore(tempFile.Path);
+        var trace = new FakeFrameworkTrace();
+        var registry = new SchedulingRegistry(
+            new SchedulingConfig { PersistJobs = false },
+            injector: null, trace: trace, persistence: store);
+        try
+        {
+            registry.TryAddCron(
+                "*/10 * * * *", "d",
+                "Load skill git-commit then review staged changes",
+                "UTC", false, out var id, out _, out _);
+
+            var drs = trace.ReadAllPublished().OfType<FrameworkEvent.DecisionRecorded>().ToList();
+            var skillRefs = drs.Where(d => d.Decision == "scheduling.skill.reference").ToList();
+            var one = Assert.Single(skillRefs);
+            Assert.Equal($"kind=cron id={id} skillName=git-commit", one.Context);
+            Assert.Equal("referenced", one.Outcome);
+        }
+        finally { registry.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+
+    // ============================================================
+    // 12) Phase 17: 多个 "Load skill X" 引用 -> 多个 trace 事件
+    // ============================================================
+    [Fact]
+    public void TryAddCron_多个LoadSkill引用_发多个Trace事件()
+    {
+        using var tempFile = TempFile.Create();
+        var store = new CronPersistenceStore(tempFile.Path);
+        var trace = new FakeFrameworkTrace();
+        var registry = new SchedulingRegistry(
+            new SchedulingConfig { PersistJobs = false },
+            injector: null, trace: trace, persistence: store);
+        try
+        {
+            registry.TryAddCron(
+                "*/15 * * * *", "d",
+                "Load skill alpha then do X; later Load skill beta-1 then do Y",
+                "UTC", false, out _, out _, out _);
+
+            var skillRefs = trace.ReadAllPublished()
+                .OfType<FrameworkEvent.DecisionRecorded>()
+                .Where(d => d.Decision == "scheduling.skill.reference")
+                .Select(d => d.Context)
+                .ToList();
+            Assert.Equal(2, skillRefs.Count);
+            Assert.Contains(skillRefs, c => c.Contains("skillName=alpha"));
+            Assert.Contains(skillRefs, c => c.Contains("skillName=beta-1"));
+        }
+        finally { registry.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+
+    // ============================================================
+    // 13) Phase 17: prompt 不含 skill 引用时,不发 trace
+    // ============================================================
+    [Fact]
+    public void TryAddCron_Prompt不含LoadSkill引用_不发SkillReferenceTrace()
+    {
+        using var tempFile = TempFile.Create();
+        var store = new CronPersistenceStore(tempFile.Path);
+        var trace = new FakeFrameworkTrace();
+        var registry = new SchedulingRegistry(
+            new SchedulingConfig { PersistJobs = false },
+            injector: null, trace: trace, persistence: store);
+        try
+        {
+            registry.TryAddCron("*/5 * * * *", "d", "just review the changelog", "UTC", false, out _, out _, out _);
+
+            var skillRefs = trace.ReadAllPublished()
+                .OfType<FrameworkEvent.DecisionRecorded>()
+                .Where(d => d.Decision == "scheduling.skill.reference")
+                .ToList();
+            Assert.Empty(skillRefs);
+        }
+        finally { registry.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+
+    // ============================================================
+    // 14) Phase 17: wakeup 也支持 skill 引用
+    // ============================================================
+    [Fact]
+    public async Task TryAddWakeup_Prompt含LoadSkill引用_发SkillReferenceTrace()
+    {
+        using var tempFile = TempFile.Create();
+        var store = new WakeupPersistenceStore(tempFile.Path);
+        var trace = new FakeFrameworkTrace();
+        var registry = new SchedulingRegistry(
+            new SchedulingConfig { PersistJobs = false },
+            injector: null, trace: trace, wakeupPersistence: store);
+        try
+        {
+            registry.TryAddWakeup(
+                DateTimeOffset.UtcNow.AddMinutes(5),
+                "Load skill daily-standup then summarize git activity",
+                "standup", out var id, out _);
+
+            var skillRefs = trace.ReadAllPublished()
+                .OfType<FrameworkEvent.DecisionRecorded>()
+                .Where(d => d.Decision == "scheduling.skill.reference")
+                .ToList();
+            var one = Assert.Single(skillRefs);
+            Assert.Equal($"kind=wakeup id={id} skillName=daily-standup", one.Context);
+        }
+        finally { await registry.DisposeAsync(); }
+    }
+
+    // ============================================================
+    // 15) Phase 17: 大小写不敏感
+    // ============================================================
+    [Theory]
+    [InlineData("load skill alpha then do X", "alpha")]
+    [InlineData("LOAD SKILL Bravo then do Y", "Bravo")]
+    [InlineData("Load  skill  charlie then do Z", "charlie")]  // 多空格
+    public void TryAddCron_Skill引用匹配_大小写和空格容错(string prompt, string expectedName)
+    {
+        using var tempFile = TempFile.Create();
+        var store = new CronPersistenceStore(tempFile.Path);
+        var trace = new FakeFrameworkTrace();
+        var registry = new SchedulingRegistry(
+            new SchedulingConfig { PersistJobs = false },
+            injector: null, trace: trace, persistence: store);
+        try
+        {
+            registry.TryAddCron("*/5 * * * *", "d", prompt, "UTC", false, out _, out _, out _);
+
+            var skillRefs = trace.ReadAllPublished()
+                .OfType<FrameworkEvent.DecisionRecorded>()
+                .Where(d => d.Decision == "scheduling.skill.reference")
+                .Select(d => d.Context)
+                .ToList();
+            var one = Assert.Single(skillRefs);
+            Assert.Contains($"skillName={expectedName}", one);
+        }
+        finally { registry.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+
     private static MonitorJob NewMonitor(string id)
     {
         return new MonitorJob(

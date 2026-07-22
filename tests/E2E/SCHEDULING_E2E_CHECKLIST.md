@@ -229,3 +229,73 @@ $cronJson | Set-Content "$env:USERPROFILE\.clawcode\cron-jobs.json"
 - 通知 30s 超时,过期视为忽略(不 enqueue)
 - 快速 fire 多个 cron 时,通知可能堆叠;VSCode 通知队列由系统管理
 - "发送到 Chat" 走现有 `sendMessage(prompt)` 路径,会自动注入当前 editor context(跟用户手输等价)
+
+## 11. Skill 调用 via prompt (Phase 17 新增)
+
+**自动化状态**:❌ 需手工。`scheduling.skill.reference` trace 已被 `SchedulingRegistryTraceTests` 单测覆盖,但完整 LLM "Load skill → 加载 → 执行"流程需真实 LLM 验证。
+
+背景:调度任务的 prompt 里可以直接写 `Load skill <name> then <do X>`,LLM 收到 fire 的 prompt 后自然调 `LoadSkill` 工具加载 skill 正文再按指令执行。详见 [docs/scheduling-skills.md](../../docs/scheduling-skills.md)。
+
+### 11.1 准备测试 skill
+
+在 ClawCode skill 目录下创建一个简单的 hello skill:
+
+```powershell
+# 用户 skill 目录(优先级最高)
+mkdir "$env:USERPROFILE\.clawcode\skills\hello-skill" -Force
+@'
+---
+name: hello-skill
+description: 简单的 hello skill,验证 LoadSkill 加载流程
+triggers: ["hello", "greet"]
+---
+
+# Hello Skill
+
+请输出 "Hello from skill!" 然后用 echo 工具打印 "skill-loaded-ok"。
+'@ | Set-Content "$env:USERPROFILE\.clawcode\skills\hello-skill\SKILL.md"
+```
+
+### 11.2 创建引用 skill 的 cron
+
+启动 TUI:
+```powershell
+.\build\dist\win-x64\clawcode.exe
+```
+
+| 步骤 | 操作 | 期望结果 |
+|------|------|----------|
+| 11.2.1 | 输入"创建一个 30 秒后触发的 wakeup,提示是 Load skill hello-skill then greet me" | LLM 调 ScheduleWakeup,返回 wakeup-xxxxxx |
+| 11.2.2 | 看 `~\.clawcode\framework.log`(或 TracePanel) | 看到 `scheduling.skill.reference` 决策事件,context 含 `kind=wakeup skillName=hello-skill` |
+| 11.2.3 | 等 30-35 秒 | TUI 收到 wakeup prompt,LLM 调 LoadSkill("hello-skill") 工具 |
+| 11.2.4 | 观察 LLM 行为 | 加载 skill 后 LLM 按 skill 正文执行:输出 "Hello from skill!" + 调 echo 工具打印 "skill-loaded-ok" |
+
+### 11.3 cron + skill 验证
+
+| 步骤 | 操作 | 期望结果 |
+|------|------|----------|
+| 11.3.1 | 输入"创建每 2 分钟的 cron,提示是 Load skill hello-skill then run it" | LLM 调 CronCreate,返回 cron-xxxxxx |
+| 11.3.2 | 看 trace | 看到 `scheduling.skill.reference` 事件,context 含 `kind=cron skillName=hello-skill` |
+| 11.3.3 | 等 2 分钟 | TUI 顶部弹 🔥 横幅;LLM 收到 prompt → 调 LoadSkill → 按 skill 正文执行 |
+
+### 11.4 多个 skill 引用验证
+
+| 步骤 | 操作 | 期望结果 |
+|------|------|----------|
+| 11.4.1 | 创建第二个 skill `second-skill`(跟 hello-skill 类似,但输出 "Hello from second!") | OK |
+| 11.4.2 | 输入"创建 30 秒后 wakeup,提示是 Load skill hello-skill then A; then Load skill second-skill then B" | LLM 调 ScheduleWakeup |
+| 11.4.3 | 看 trace | 看到 2 个 `scheduling.skill.reference` 事件,skillName 分别是 hello-skill 和 second-skill |
+| 11.4.4 | 等 30-35 秒 | LLM 先加载 hello-skill 执行 A,再加载 second-skill 执行 B(LLM 自己组织顺序) |
+
+### 11.5 引用不存在的 skill(负向验证)
+
+| 步骤 | 操作 | 期望结果 |
+|------|------|----------|
+| 11.5.1 | 输入"创建 wakeup,提示是 Load skill nonexistent-skill then do X" | 创建成功(调度子系统不校验) |
+| 11.5.2 | 等到 fire | LLM 收到 prompt,调 LoadSkill("nonexistent-skill") 拿到错误,LLM 据此决定如何处理(可能告知用户 skill 不存在) |
+
+### 11.6 已知限制
+
+- 调度子系统不校验 skill 名字是否存在 — 依赖 LLM 调 LoadSkill 失败时自行决定如何处理
+- `Load skill` 之外的大小写变体(`load skill`、`LOAD SKILL`)都识别,但 `Use skill` / `@skill` 等替代语法不识别(工具描述只教一种格式)
+- skill 正文不能反注入(注入器只塞 prompt,skill markdown 由 LoadSkill 工具返回),但 LLM 行为上等价

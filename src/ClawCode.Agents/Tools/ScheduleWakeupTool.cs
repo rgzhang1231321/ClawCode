@@ -33,7 +33,9 @@ public sealed class ScheduleWakeupTool
                 "After firing the wakeup is automatically removed (not persisted). " +
                 "Accepts ISO 8601 UTC, relative durations ('in 30m', 'in 2h', 'in 1d'), or natural language ('at 9am', 'tomorrow at 8am'). " +
                 "Empty timezone uses SchedulingConfig.DefaultTimezone (default 'Asia/Shanghai', Beijing time) for natural-language parsing. " +
-                "Maximum lead time is configurable via SchedulingConfig.MaxWakeupLeadTimeMs (default 7 days).");
+                "Maximum lead time is configurable via SchedulingConfig.MaxWakeupLeadTimeMs (default 7 days). " +
+                "Skill invocation: write the prompt as 'Load skill <name> then <what to do>' (e.g. 'in 5m, Load skill daily-standup then summarize my git activity'); " +
+                "the agent will call LoadSkill itself and proceed with the skill's instructions.");
     }
 
     [Description("Schedule a one-shot wakeup. Returns job id and fire time (UTC).")]

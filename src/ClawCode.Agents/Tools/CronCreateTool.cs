@@ -34,7 +34,9 @@ public sealed class CronCreateTool
                 "Returns the job id, next fire time (UTC), and the registered cron expression. " +
                 "Empty timezone uses SchedulingConfig.DefaultTimezone (default 'Asia/Shanghai', Beijing time). " +
                 "The job persists across restarts if SchedulingConfig.PersistJobs is true. " +
-                "Use CronList to inspect and CronDelete to remove.");
+                "Use CronList to inspect and CronDelete to remove. " +
+                "Skill invocation: write the prompt as 'Load skill <name> then <what to do>' (e.g. 'Load skill git-commit then review staged changes and suggest a commit message'); " +
+                "the agent will call LoadSkill itself and proceed with the skill's instructions.");
     }
 
     [Description("Create a scheduled cron job that injects the given prompt into the agent at each fire time. Returns job id and next fire time.")]
