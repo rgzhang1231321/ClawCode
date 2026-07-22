@@ -327,6 +327,20 @@ public sealed class SchedulingRegistry : IAsyncDisposable
                 outcome: $"id-conflict id={job.Id}");
             return false;
         }
+        // Phase 16:订阅通知事件 -> 通过 IAgentInjector 主动推送给 agent
+        //   重要:订阅必须在 TryAdd 之后,这样 id 冲突的 job 不会订阅泄露
+        //   late-bind injector:不在 AddMonitor 时 capture 引用,而是 fire 时再
+        //   Volatile.Read(ref _injector),跟 TickAsync 一样支持 SetInjector 热替换
+        job.OnMatched += () =>
+        {
+            var inj = Volatile.Read(ref _injector);
+            FireMonitorMatchAsync(job, inj);
+        };
+        job.OnCompleted += () =>
+        {
+            var inj = Volatile.Read(ref _injector);
+            FireMonitorCompletedAsync(job, inj);
+        };
         // Phase 15:持久化新 monitor
         _ = _monitorPersistence?.SaveAsync(_monitors.Values);
         PublishSchedulingDecision(
@@ -334,6 +348,69 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             context: $"command={Truncate(job.Command, 60)} pattern={job.Pattern ?? "(none)"} bg={job.Background}",
             outcome: $"id={job.Id}");
         return true;
+    }
+
+    /// <summary>
+    /// Phase 16:命中即推 monitor_match。Volatile.Read 守护,只推一次
+    /// (MatchFound 字段本身在 MonitorJob.FireMatchIfFirst 已 lock 守护,这里是双保险)。
+    /// </summary>
+    private void FireMonitorMatchAsync(MonitorJob job, IAgentInjector injector)
+    {
+        if (job.Pattern is null) return;  // 没 pattern 不会触发,防御性
+        var matchedLine = job.GetSnapshot();
+        // 抓取匹配行(从 buffer 末尾回看,避免截断太长)
+        var lastNewline = matchedLine.LastIndexOf('\n', Math.Max(0, matchedLine.Length - 2));
+        var line = lastNewline >= 0
+            ? matchedLine[(lastNewline + 1)..].TrimEnd('\r')
+            : matchedLine.TrimEnd('\r');
+        if (line.Length > 200) line = line[..200] + "…";
+        _ = SafeInjectAsync(injector,
+            $"[Monitor match] id={job.Id} pattern={job.Pattern}\n{line}",
+            "monitor_match", job.Id);
+    }
+
+    /// <summary>
+    /// Phase 16:进程退出推 monitor_done -- 含完整 output + 状态/退出码/命中标志/字符数
+    /// (注入内容大,但 monitor_done 是 one-shot,LLM 不需要轮询就能拿到全貌)
+    /// </summary>
+    private void FireMonitorCompletedAsync(MonitorJob job, IAgentInjector injector)
+    {
+        string status;
+        int exitCode;
+        bool matched;
+        int chars;
+        lock (job.Lock)
+        {
+            status = job.Status;
+            exitCode = job.ExitCode ?? -1;
+            matched = job.MatchFound;
+            chars = job.CharCount;
+        }
+        var output = job.GetSnapshot();
+        // 输出截断(避免极大 buffer 撑爆 trace event) -- 1MB cap 已经在 MonitorJob 里,
+        //   这里再截到 8KB 给 LLM 阅读友好
+        const int maxOutputChars = 8192;
+        if (output.Length > maxOutputChars)
+        {
+            output = output[..maxOutputChars] + $"\n... [truncated, total chars={chars}]";
+        }
+        _ = SafeInjectAsync(injector,
+            $"[Monitor done] id={job.Id} status={status} exit={exitCode} matched={matched} chars={chars}\n{output}",
+            "monitor_done", job.Id);
+    }
+
+    /// <summary>Phase 16:injector 调用统一 try/catch 包装 -- 注入失败不抛、不影响调用方</summary>
+    private static async Task SafeInjectAsync(IAgentInjector injector, string prompt, string kind, string sourceId)
+    {
+        try
+        {
+            await injector.InjectAsync(prompt, kind, sourceId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 吞掉:injector 内部可能 throw(IPC 断连 / TUI ChatLoop 已退出);
+            //   通知钩子不能因为这个挂掉后续 monitor 流程
+        }
     }
 
     public MonitorJob? GetMonitor(string id)

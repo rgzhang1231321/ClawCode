@@ -306,6 +306,8 @@ public sealed class MonitorTool
                     job.CompletedAt = DateTimeOffset.UtcNow;
                 }
                 job.Append("[Error] failed to start process\n");
+                // Phase 16:启动失败也是终态,触发 OnCompleted
+                job.FireCompletedIfFirst();
                 return;
             }
 
@@ -421,6 +423,9 @@ public sealed class MonitorTool
                 else
                     job.Status = MonitorJobStatus.Exited;
             }
+            // Phase 16:通知订阅者(monitor_done) -- 内部 CAS 保证只触发一次,
+            //   即使 RunProcessAsync 被多次进入(理论上不应该)也不重复 inject
+            job.FireCompletedIfFirst();
         }
         catch (Exception ex)
         {
@@ -430,18 +435,18 @@ public sealed class MonitorTool
                 job.CompletedAt = DateTimeOffset.UtcNow;
             }
             job.Append($"[Error] {ex.GetType().Name}: {ex.Message}\n");
+            // Phase 16:异常路径也是终态,触发 OnCompleted(CAS 守护,不与上面重复)
+            job.FireCompletedIfFirst();
         }
     }
 
     private static void AppendLine(MonitorJob job, string line, Regex? patternRegex)
     {
         job.Append(line + "\n");
+        // Phase 16:命中检测集中到 MonitorJob.FireMatchIfFirst -- 内部 lock + 首次守护 + 触发 OnMatched 事件
         if (patternRegex is not null && patternRegex.IsMatch(line))
         {
-            lock (job.Lock)
-            {
-                job.MatchFound = true;
-            }
+            job.FireMatchIfFirst();
         }
     }
 

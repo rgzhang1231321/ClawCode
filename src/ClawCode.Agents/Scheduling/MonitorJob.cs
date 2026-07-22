@@ -38,6 +38,16 @@ public sealed class MonitorJob : IDisposable
     private readonly StringBuilder _buffer = new();
     private readonly object _lock = new();
 
+    // Phase 16:通知钩子 -- registry 在 AddMonitor 时订阅,触发后调 IAgentInjector.InjectAsync
+    //   - OnMatched: 首次 pattern 命中(AppendLine 内,Volatile.Read 守护)
+    //   - OnCompleted: 终态(Matched/Timeout/Exited/Cancelled/Failed),MarkCompletedOnce CAS 守护
+    // 事件不带参数 -- registry 端从 job 字段读最新状态,避免事件栈与字段状态不一致
+    public event Action? OnMatched;
+    public event Action? OnCompleted;
+
+    // 0 = 未完成,1 = 已完成(Interlocked CAS,确保 OnCompleted 只触发一次)
+    private int _isCompletedFlag;
+
     /// <summary>
     /// 暴露给外部(Registry / Tool)用于同步访问 mutable 字段(Status / ExitCode / CompletedAt 等)。
     /// 内部 Append/GetSnapshot 已经在用 _lock。
@@ -102,5 +112,40 @@ public sealed class MonitorJob : IDisposable
     public void Dispose()
     {
         Cts.Dispose();
+    }
+
+    // ==================== Phase 16: 通知钩子 ====================
+
+    /// <summary>
+    /// 首次 pattern 命中触发 OnMatched。AppendLine 内部 lock 守护,确保只触发一次。
+    /// 调用方应把 AppendLine 的命中检查逻辑集中到这里,避免外部直接改 MatchFound 字段。
+    /// </summary>
+    public void FireMatchIfFirst()
+    {
+        bool firstTime = false;
+        lock (_lock)
+        {
+            if (!MatchFound)
+            {
+                MatchFound = true;
+                firstTime = true;
+            }
+        }
+        if (firstTime)
+        {
+            // 回调异常吞掉,防止上游 task 死
+            try { OnMatched?.Invoke(); } catch { /* Phase 16:callback 异常不传播 */ }
+        }
+    }
+
+    /// <summary>
+    /// 终态触发 OnCompleted。Interlocked CAS 守护,RunProcessAsync 多次尝试设置状态时也只触发一次。
+    /// </summary>
+    public void FireCompletedIfFirst()
+    {
+        if (Interlocked.CompareExchange(ref _isCompletedFlag, 1, 0) == 0)
+        {
+            try { OnCompleted?.Invoke(); } catch { /* Phase 16:callback 异常不传播 */ }
+        }
     }
 }
