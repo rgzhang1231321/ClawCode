@@ -78,8 +78,20 @@
     "menus": {
       "view/title": [
         {
+          "command": "clawcode.openInEditorTab",
+          "when": "view == clawcode.chatView",
+          "group": "navigation@0"
+        },
+        {
           "command": "clawcode.restartCli",
           "when": "view == clawcode.chatView",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/title/bar": [
+        {
+          "command": "clawcode.openInNewTab",
+          "when": "editorIsOpen",
           "group": "navigation@1"
         }
       ],
@@ -94,6 +106,10 @@
         {
           "command": "clawcode.sendSelection",
           "when": "editorHasSelection"
+        },
+        {
+          "command": "clawcode.openInNewTab",
+          "when": "true"
         }
       ]
     },
@@ -121,6 +137,18 @@
         "command": "clawcode.sendSelection",
         "title": "ClawCode: Send Selection to Chat",
         "category": "ClawCode"
+      },
+      {
+        "command": "clawcode.openInEditorTab",
+        "title": "ClawCode: Open Chat in Editor Tab",
+        "category": "ClawCode",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "clawcode.openInNewTab",
+        "title": "ClawCode: New Chat Tab",
+        "category": "ClawCode",
+        "icon": "$(add)"
       }
     ],
     "configuration": {

@@ -24,7 +24,9 @@ import {
     HelloAckEvent,
     IpcEvent,
     IpcRequest,
+    IpcSessionItem,
     ResultEvent,
+    SessionsListedEvent,
     WakeupEvent,
 } from './protocol';
 import {
@@ -151,6 +153,12 @@ export class ClawCodeProcess extends EventEmitter {
     private disposed = false;
     private stdinWriteLock: Promise<void> = Promise.resolve();
     private options: Required<ClawCodeProcessOptions>;
+    /**
+     * 最近一次 sessions_listed 事件的会话列表(list_sessions 请求的回执)。
+     * 供 ChatViewProvider.handleOpenHistory 弹 QuickPick 时取数。
+     * 重启 / 重新 list 时会被覆盖。
+     */
+    private _lastSessions: IpcSessionItem[] = [];
 
     constructor(options: ClawCodeProcessOptions = { executable: 'clawcode' }) {
         super();
@@ -182,6 +190,42 @@ export class ClawCodeProcess extends EventEmitter {
     /** 暴露 RequestMatcher 让测试驱动(不直接给业务用)。 */
     getMatcherForTest(): RequestMatcher {
         return this.matcher;
+    }
+
+    /**
+     * 取最近一次 sessions_listed 事件的会话列表。
+     * 初始为空数组,首次 list_sessions 请求收到回执后才填充。
+     * ChatViewProvider.handleOpenHistory 用这个弹 QuickPick,避免再发一次 list_sessions。
+     */
+    getLastSessions(): readonly IpcSessionItem[] {
+        return this._lastSessions;
+    }
+
+    /**
+     * 等待子进程退出(resolve void)。已退出立即 resolve,disposed 后永不 resolve。
+     * ChatPanel.dispose 用这个做 "shutdown -> 等 exit" 同步。
+     */
+    waitForProcessExit(): Promise<void> {
+        if (!this.child || this.child.exitCode !== null || this.child.killed) {
+            return Promise.resolve();
+        }
+        return new Promise<void>((resolve) => {
+            const onExit = () => { resolve(); };
+            this.child?.once('exit', onExit);
+        });
+    }
+
+    /**
+     * 强制 kill 子进程(不经过 shutdown 握手)。ChatPanel.dispose 在
+     * shutdown 超时后调用这个兜底。
+     */
+    kill(signal: NodeJS.Signals = 'SIGKILL'): boolean {
+        if (!this.child) return false;
+        try {
+            return this.child.kill(signal);
+        } catch {
+            return false;
+        }
     }
 
     /**
@@ -368,6 +412,10 @@ export class ClawCodeProcess extends EventEmitter {
             case 'sessions_listed':
             case 'checkpoint_written':
             case 'compacted':
+                // sessions_listed 时把会话列表缓存到 _lastSessions(供 handleOpenHistory 取)
+                if (evt.type === 'sessions_listed') {
+                    this._lastSessions = (evt as SessionsListedEvent).sessions;
+                }
                 this.emit('misc', evt);
                 break;
             case 'wakeup_event': {

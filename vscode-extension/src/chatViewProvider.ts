@@ -22,6 +22,7 @@
  */
 
 import * as crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import { ClawCodeProcess, ProcessState } from './clawcodeProcess';
@@ -30,8 +31,11 @@ import {
     ChunkEvent,
     HelloAckEvent,
     IpcEvent,
+    IpcSessionItem,
+    ListSessionsRequest,
     ResultEvent,
     ErrorEvent,
+    ResumeRequest,
     SendRequest,
     WakeupEvent,
 } from './protocol';
@@ -61,20 +65,22 @@ export type WebviewInbound =
     | { kind: 'cancel' }                                             // 用户点了取消
     | { kind: 'ready' }                                              // webview 已加载完成
     | { kind: 'approve'; requestId: string; decision: UiDecision; reason?: string }  // Phase 5:用户点了审批按钮
-    | { kind: 'view_diff'; toolName: string; argsJson: string };                      // Phase 5:用户点了 "View Diff"
+    | { kind: 'view_diff'; toolName: string; argsJson: string }
+    | { kind: 'open_history' };
 
 export type WebviewOutbound =
-    | { kind: 'state'; state: ProcessState }                         // 进程状态变化
-    | { kind: 'hello_ack'; snapshot: HelloAckEvent }                 // 握手成功,带 agent 配置
-    | { kind: 'chunk'; chunk: ChunkEvent }                           // 流式文本 / 工具调用(透传)
-    | { kind: 'result'; result: ResultEvent }                        // 请求回执
-    | { kind: 'error'; error: ErrorEvent }                           // 协议级错误
-    | { kind: 'stderr'; line: string }                               // CLI 诊断日志(可选显示)
-    | { kind: 'approval_card'; card: ApprovalCardData }              // Phase 5:展示审批卡片
-    | { kind: 'tool_call_card'; card: ToolCallCardData }             // Phase 5:展示工具调用卡片(独立于 chunk 透传)
-    | { kind: 'approval_resolved'; requestId: string; outcome: 'approved' | 'denied' | 'error'; message?: string }  // Phase 5:审批结果通知
-    | { kind: 'context_status'; text: string; selectionText?: string }  // Phase 6:编辑器上下文状态条(轻量提示)
-    | { kind: 'wakeup_event'; evt: WakeupEvent };                    // Phase 11:调度子系统 wakeup 通知(非侵入 banner)
+    | { kind: 'state'; state: ProcessState }
+    | { kind: 'hello_ack'; snapshot: HelloAckEvent }
+    | { kind: 'chunk'; chunk: ChunkEvent }
+    | { kind: 'result'; result: ResultEvent }
+    | { kind: 'error'; error: ErrorEvent }
+    | { kind: 'stderr'; line: string }
+    | { kind: 'approval_card'; card: ApprovalCardData }
+    | { kind: 'tool_call_card'; card: ToolCallCardData }
+    | { kind: 'approval_resolved'; requestId: string; outcome: 'approved' | 'denied' | 'error'; message?: string }
+    | { kind: 'context_status'; text: string; selectionText?: string }
+    | { kind: 'wakeup_event'; evt: WakeupEvent }
+    | { kind: 'session_loaded'; sessionId: string; name?: string };
 
 /**
  * WebviewViewProvider 实现 -- 注册到 vscode 的 viewsContainers.activitybar。
@@ -318,8 +324,68 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
     }
 
-    /** 处理 webview 发来的消息(转发给 process)。 */
-    private async handleWebviewMessage(msg: WebviewInbound): Promise<void> {
+    /**
+     * 把当前绑定的 webview 复制成 editor tab 视图(legacy 单 tab 路径)。
+     *
+     * 行为:新建一个 WebviewPanel,沿用同一个 ChatViewProvider 绑定的 process。
+     * 重新触发 resolveWebviewView 路径:重新生成 nonce、buildHtml、注册 diffProvider。
+     * 这样 sidebar 跟 editor tab 共享同一进程,避免双进程 + 双历史。
+     *
+     * 多 tab 需求(每 tab 独立进程)走 ChatPanel + ChatPanelManager 路径,
+     * 见 src/chatPanel.ts。
+     */
+    openInEditorTab(): void {
+        const panel = vscode.window.createWebviewPanel(
+            'clawcode.chatEditorTab',
+            'ClawCode',
+            vscode.ViewColumn.Active,
+            {
+                enableScripts: true,
+                enableForms: false,
+                // editor tab 切换时不销毁,保留对话上下文
+                retainContextWhenHidden: true,
+                localResourceRoots: [
+                    vscode.Uri.joinPath(this.extensionUri, 'media'),
+                ],
+            },
+        );
+        const nonce = generateNonce();
+        const mediaDir = vscode.Uri.joinPath(this.extensionUri, 'media');
+        panel.webview.html = this.buildHtmlFor(nonce, panel.webview, mediaDir);
+        // 把 panel 的 message 桥接到同一个 handleWebviewMessage
+        const msgDisposable = panel.webview.onDidReceiveMessage(
+            (msg: WebviewInbound) => { void this.handleWebviewMessage(msg); },
+        );
+        // 进程状态变更时也推到 panel
+        const proc = this.process;
+        const onState = (state: ProcessState) => {
+            panel.webview.postMessage({ kind: 'state', state }).then(
+                () => { /* ok */ },
+                () => { /* swallow */ },
+            );
+        };
+        // 显式 cast 到 EventEmitter 调 on/off
+        if (proc) (proc as unknown as EventEmitter).on('stateChanged', onState);
+        panel.onDidDispose(() => {
+            msgDisposable.dispose();
+            if (proc) (proc as unknown as EventEmitter).off('stateChanged', onState);
+        });
+        // 立即推一次当前状态
+        if (proc) {
+            panel.webview.postMessage({ kind: 'state', state: proc.currentState }).then(
+                () => { /* ok */ },
+                () => { /* swallow */ },
+            );
+        }
+    }
+
+    /** 对外暴露 buildHtml(ChatPanel 用),避免把 private 改成 public 影响其它调用。 */
+    buildHtmlFor(nonce: string, webview: vscode.Webview, mediaDir: vscode.Uri): string {
+        return this.buildHtml(nonce, webview, mediaDir);
+    }
+
+    /** 处理 webview 发来的消息(转发给 process)。ChatPanel 直接调用,不走 postMessage 中转。 */
+    public async handleWebviewMessage(msg: WebviewInbound): Promise<void> {
         if (!this.process) {
             console.warn('[ClawCode] webview message received but process not bound');
             return;
@@ -369,6 +435,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             }
             case 'view_diff': {
                 await this.handleViewDiff(msg.toolName, msg.argsJson);
+                break;
+            }
+            case 'open_history': {
+                await this.handleOpenHistory();
                 break;
             }
             default:
@@ -589,6 +659,79 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     /**
+     * 处理 webview 端的 "历史" 按钮:
+     *   1) 发 list_sessions 给 CLI,等 sessions_listed 事件被 process 缓存
+     *   2) 从 process.getLastSessions() 读最新列表
+     *   3) 弹 VSCode QuickPick(顶部放"新会话"选项)
+     *   4) 选了历史会话 -> 发 resume;成功 -> 通知 webview 清空 + 显示"已加载"
+     *
+     * 协议路径(list_sessions / resume)对齐 docs/ipc-protocol.md §3.7-§3.8。
+     * 反模式:不校验 session id(CLI 已做 name 退化匹配)。
+     */
+    private async handleOpenHistory(): Promise<void> {
+        if (!this.process) {
+            vscode.window.showWarningMessage('ClawCode: 进程未就绪,无法列出会话');
+            return;
+        }
+        // 1) 发 list_sessions -- sessions_listed 事件由 process 缓存到 _lastSessions
+        const listReq: ListSessionsRequest = {
+            id: `list-${Date.now()}`,
+            type: 'list_sessions',
+        };
+        const listResult = await this.process.send(listReq);
+        if (!listResult.ok) {
+            vscode.window.showErrorMessage(
+                `ClawCode: 列出会话失败 - ${listResult.error?.message ?? '未知错误'}`,
+            );
+            return;
+        }
+        // 2) 取最近一次 list 的结果(由 ClawCodeProcess.sessions_listed 事件 handler 缓存)
+        const sessions = this.process.getLastSessions();
+        if (sessions.length === 0) {
+            vscode.window.showInformationMessage('ClawCode: 暂无已保存会话');
+            return;
+        }
+        // 3) 弹 QuickPick
+        const items: Array<vscode.QuickPickItem & { sessionId?: string }> = [
+            {
+                label: '$(add) 新会话',
+                description: '开始一个全新的对话',
+            },
+            ...sessions.map((s: IpcSessionItem) => ({
+                label: s.name || s.id.slice(0, 12),
+                description: `${s.model} · ${formatBytes(s.sizeBytes)} · ${formatRelativeTime(s.updatedAt)}`,
+                sessionId: s.id,
+            })),
+        ];
+        const picked = await vscode.window.showQuickPick(items, {
+            title: 'ClawCode 会话',
+            placeHolder: '选择要恢复的会话,或新开一个',
+            matchOnDescription: true,
+        });
+        if (!picked) return; // 用户取消
+        if (!picked.sessionId) return; // 选了"新会话",不做任何动作(保持当前会话)
+        // 4) 发 resume
+        const resumeReq: ResumeRequest = {
+            id: `resume-${Date.now()}`,
+            type: 'resume',
+            idOrName: picked.sessionId,
+        };
+        const resumeResult = await this.process.send(resumeReq);
+        if (!resumeResult.ok) {
+            vscode.window.showErrorMessage(
+                `ClawCode: 恢复失败 - ${resumeResult.error?.message ?? '未知错误'}`,
+            );
+            return;
+        }
+        // 5) 通知 webview 清空消息流 + 显示 "已加载" 提示
+        this.postMessage({
+            kind: 'session_loaded',
+            sessionId: picked.sessionId,
+            name: picked.label,
+        });
+    }
+
+    /**
      * 构造 webview HTML -- 从 media/chat.html 读模板,替换占位符。
      *
      * 占位符(对齐 media/chat.html):
@@ -677,6 +820,33 @@ const FALLBACK_HTML = /* html */ `<!DOCTYPE html>
  */
 function generateNonce(): string {
     return crypto.randomBytes(16).toString('base64');
+}
+
+/** 字节数 -> 人类可读(对齐 VSCode 状态栏习惯,小数 1 位)。 */
+function formatBytes(n: number): string {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+    return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
+}
+
+/** ISO 时间 -> 相对时间("3 分钟前" / "2 小时前" / "刚刚" / "5 天前")。 */
+function formatRelativeTime(iso: string): string {
+    const t = Date.parse(iso);
+    if (Number.isNaN(t)) return iso;
+    const diffMs = Date.now() - t;
+    if (diffMs < 0) return '刚刚';
+    const sec = Math.floor(diffMs / 1000);
+    if (sec < 60) return '刚刚';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} 分钟前`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr} 小时前`;
+    const day = Math.floor(hr / 24);
+    if (day < 30) return `${day} 天前`;
+    const mon = Math.floor(day / 30);
+    if (mon < 12) return `${mon} 个月前`;
+    return `${Math.floor(mon / 12)} 年前`;
 }
 
 /** Re-export 让 extension.ts 不用单独导 protocol。 */

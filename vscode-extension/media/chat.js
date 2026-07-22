@@ -27,22 +27,20 @@
  *   pending -> approval_resolved outcome=error -> 恢复 pending 态(允许重试)
  */
 
-// @ts-nocheck -- webview 环境,VSCode 注入 acquireVsCodeApi 全局
-declare function acquireVsCodeApi(): {
-    postMessage(msg: unknown): void;
-};
-
+// webview 环境,VSCode 注入 acquireVsCodeApi 全局
+// 注意:本文件是纯 JS(浏览器直加载),不要在这里写 TypeScript 语法
 const vscode = acquireVsCodeApi();
 
 // DOM 引用
 const messagesEl = document.getElementById('messages');
 const statusEl = document.getElementById('status');
 const contextStatusEl = document.getElementById('contextStatus');
-const inputEl = document.getElementById('input') as HTMLTextAreaElement;
-const sendBtn = document.getElementById('sendBtn') as HTMLButtonElement;
-const cancelBtn = document.getElementById('cancelBtn') as HTMLButtonElement;
-const resetBtn = document.getElementById('resetBtn') as HTMLButtonElement;
-const composerEl = document.getElementById('composer') as HTMLFormElement;
+const inputEl = document.getElementById('input');
+const sendBtn = document.getElementById('sendBtn');
+const cancelBtn = document.getElementById('cancelBtn');
+const resetBtn = document.getElementById('resetBtn');
+const historyBtn = document.getElementById('historyBtn');
+const composerEl = document.getElementById('composer');
 
 // 状态
 let currentAgentMsgEl = null; // 当前 agent 消息气泡(用于流式追加)
@@ -75,6 +73,11 @@ function postReset() {
     messagesEl.innerHTML = '';
     currentAgentMsgEl = null;
     approvalCards.clear();
+}
+
+// 新会话切换:用户点"历史"按钮 -> 弹 QuickPick 选会话,选完 host 发 session_loaded -> 这里清空
+function postOpenHistory() {
+    vscode.postMessage({ kind: 'open_history' });
 }
 
 // Phase 5:用户点审批按钮 -- 本地乐观更新 + postMessage
@@ -139,6 +142,14 @@ window.addEventListener('message', (event) => {
         case 'wakeup_event':
             // Phase 11:渲染非侵入 banner(⏰ / 🔥 + prompt 预览,不抢焦点,不阻塞)
             onWakeupBanner(msg.evt);
+            break;
+        case 'session_loaded':
+            // 用户在 QuickPick 选了历史会话并 resume 成功 -> 清空消息区 + 提示已加载
+            messagesEl.innerHTML = '';
+            currentAgentMsgEl = null;
+            approvalCards.clear();
+            const name = msg.name ? ` (${msg.name})` : '';
+            appendInfoMessage(`已加载会话 ${msg.sessionId.slice(0, 12)}${name}`);
             break;
         default:
             console.warn('[ClawCode chat.js] unknown message:', msg);
@@ -649,6 +660,12 @@ resetBtn.addEventListener('click', () => {
         postReset();
     }
 });
+
+if (historyBtn) {
+    historyBtn.addEventListener('click', () => {
+        postOpenHistory();
+    });
+}
 
 // Phase 6:@file 引用提示 -- 监听输入框内容,检测到 @file: 时显示提示
 inputEl.addEventListener('input', () => {

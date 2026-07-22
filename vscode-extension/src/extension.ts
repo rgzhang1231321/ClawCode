@@ -17,6 +17,8 @@
 import * as vscode from 'vscode';
 import { ClawCodeProcess, ProcessState } from './clawcodeProcess';
 import { ChatViewProvider } from './chatViewProvider';
+import { ChatPanelManager } from './chatPanelManager';
+import type { ResolvedCli } from './chatPanel';
 import {
     HelloRequest,
     PROTOCOL_VERSION,
@@ -31,6 +33,12 @@ let viewProvider: ChatViewProvider | null = null;
 let outputChannel: vscode.OutputChannel | null = null;
 let statusBarItem: vscode.StatusBarItem | null = null;
 let helloDisposables: vscode.Disposable[] = [];
+
+/**
+ * 多 tab + 历史:editor tab 面板管理器(独立进程)。
+ * 跟 sidebar viewProvider 独立,各跑各的进程。
+ */
+let panelManager: ChatPanelManager | null = null;
 
 /** 扩展激活入口。 */
 export function activate(context: vscode.ExtensionContext): void {
@@ -73,7 +81,29 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.commands.registerCommand('clawcode.sendSelection', async () => {
             await viewProvider?.sendSelectionFromActiveEditor();
         }),
+        // 侧栏太窄时,用户可以用这个命令把聊天开在编辑器 tab(宽版)
+        // 跟 openInNewTab 区别:openInEditorTab 复用 sidebar 的 process(单进程多视图);
+        // openInNewTab 启动独立 process(多 tab 互不干扰)。
+        vscode.commands.registerCommand('clawcode.openInEditorTab', () => {
+            viewProvider?.openInEditorTab();
+        }),
+        // 多 tab + 历史:editor 顶部工具栏按钮,新建独立 ClawCode tab(独立进程)
+        vscode.commands.registerCommand('clawcode.openInNewTab', () => {
+            if (!panelManager) {
+                vscode.window.showErrorMessage('ClawCode: panel manager 未初始化');
+                return;
+            }
+            panelManager.openNew();
+        }),
     );
+
+    // 2.0) 多 tab + 历史:初始化 panelManager(走跟 sidebar 一样的 createProcess 解析路径)
+    panelManager = new ChatPanelManager(
+        context.extensionUri,
+        outputChannel!,
+        getResolvedCli,
+    );
+    context.subscriptions.push(panelManager);
 
     // 2.1) Phase 6:监听 active editor / selection 变化 -> 更新 webview 状态条
     // 反模式:不在 selection 变化时发请求(只更新状态条提示),send 仅由用户主动触发
@@ -152,6 +182,24 @@ export function activate(context: vscode.ExtensionContext): void {
     clawProcess.on('parseError', (err) => {
         outputChannel?.appendLine(`[parseError] ${err.message} raw=${err.rawLine}`);
     });
+
+    // 多 tab + 历史:状态栏显示当前活跃 panel 数(用户开了几个 tab 一目了然)
+    updateStatusBarPanelCount();
+}
+
+/**
+ * 多 tab + 历史:更新状态栏显示当前活跃 panel 数。
+ * panelManager 不存在 -> 不显示附加信息;有 0 个 -> 不附加;>=1 个 -> " (N tabs)"。
+ */
+function updateStatusBarPanelCount(): void {
+    if (!statusBarItem) return;
+    const n = panelManager?.count() ?? 0;
+    if (n === 0) return; // 状态栏文本已经被 helloAck / 启动时设置好,不打扰
+    // 保留原 model 文本,在末尾追加 tab 数
+    const cur = statusBarItem.text;
+    if (!cur.includes('tabs)')) {
+        statusBarItem.text = `${cur} (${n} tab${n > 1 ? 's' : ''})`;
+    }
 }
 
 /**
@@ -210,6 +258,32 @@ function createProcess(): ClawCodeProcess | null {
 }
 
 /**
+ * 多 tab + 历史:给 ChatPanelManager 用的 ResolvedCli 解析函数。
+ * 走跟 createProcess 一样的路径解析,但不构造 ClawCodeProcess(panel 自己构造),
+ * 也不弹路径失败提示(panel 失败时单独处理)。
+ */
+function getResolvedCli(): ResolvedCli {
+    const config = vscode.workspace.getConfiguration('clawcode');
+    const configuredPath = config.get<string>('executablePath', 'clawcode');
+    const requestTimeoutMs = config.get<number>('requestTimeoutMs', 60_000);
+    const restartMax = config.get<number>('restartMaxAttempts', 3);
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const resolved = resolveClawCodeExecutable({
+        configPath: configuredPath,
+        envPath: process.env.CLAWCODE_PATH,
+    });
+    // 兜底:resolve 失败时仍用 configuredPath(让 panel 自己 spawn 时 ENOENT 报错)
+    // 不弹错误 -- sidebar 已经弹过,避免重复打扰
+    return {
+        path: resolved.path ?? configuredPath,
+        cwd: workspaceRoot,
+        requestTimeoutMs,
+        restartMaxAttempts: restartMax,
+        env: { ...process.env },
+    };
+}
+
+/**
  * Hello 握手(§2.2)。
  * - 生成 hello 请求,protocolVersion=1,clientVersion=扩展版本
  * - send 内部监听 helloAck 事件 resolve(10s 超时)
@@ -241,6 +315,13 @@ export async function deactivate(): Promise<void> {
         try { d.dispose(); } catch { /* swallow */ }
     }
     helloDisposables = [];
+    // 多 tab + 历史:先释放 panelManager(关掉所有独立 panel + 杀子进程)
+    if (panelManager) {
+        await panelManager.disposeAll().catch((err: Error) => {
+            outputChannel?.appendLine(`[deactivate] panelManager dispose error: ${err.message}`);
+        });
+        panelManager = null;
+    }
     if (clawProcess) {
         await clawProcess.dispose().catch((err) => {
             outputChannel?.appendLine(`[deactivate] process dispose error: ${(err as Error).message}`);

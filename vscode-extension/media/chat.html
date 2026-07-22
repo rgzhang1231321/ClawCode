@@ -3,11 +3,13 @@
 <head>
     <meta charset="UTF-8" />
     <!-- CSP 由 chatViewProvider 注入 -- 占位符 {{cspSource}} / {{nonce}} -->
+    <!-- 注意:style-src 必须允许 {{cspSource}},否则从 media/chat.css 的 <link> 加载会被 CSP 拦截 -->
+    <!--       (<link> 不带 nonce,只能靠 host 匹配) -->
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none';
                    img-src {{cspSource}} https: data:;
                    font-src {{cspSource}};
-                   style-src 'nonce-{{nonce}}';
+                   style-src {{cspSource}} 'unsafe-inline';
                    script-src 'nonce-{{nonce}}';
                    connect-src {{cspSource}};" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -38,6 +40,7 @@
                 <button id="sendBtn" type="submit" disabled>发送</button>
                 <button id="cancelBtn" type="button" disabled>取消</button>
                 <button id="resetBtn" type="button">重置</button>
+                <button id="historyBtn" type="button" title="切换历史会话">📋 历史</button>
             </div>
         </form>
     </div>
