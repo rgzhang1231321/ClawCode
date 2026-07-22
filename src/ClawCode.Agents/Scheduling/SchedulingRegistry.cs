@@ -133,6 +133,14 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         id = newId;
         nextFireAt = next;
 
+        // Phase 14:publish trace -- 用户加 cron 是关键决策点,TracePanel 可见
+        //   decision 命名跟现有约定对齐(点分路径):scheduling.cron.add
+        //   outcome 返 id 而不是 success -- LLM 回放时直接知道哪个 cron 被加
+        PublishSchedulingDecision(
+            decision: "scheduling.cron.add",
+            context: $"cron={cron} tz={effectiveTimezone} prompt={Truncate(prompt, 40)}",
+            outcome: $"id={newId}");
+
         // 异步持久化(fire-and-forget)
         _ = _persistence?.SaveAsync(_cronJobs.Values);
         return true;
@@ -143,9 +151,17 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         if (!_cronJobs.TryRemove(id, out _))
         {
             error = $"Unknown cron id: {id}";
+            PublishSchedulingDecision(
+                decision: "scheduling.cron.remove",
+                context: $"id={id}",
+                outcome: $"error={error}");
             return false;
         }
         error = null;
+        PublishSchedulingDecision(
+            decision: "scheduling.cron.remove",
+            context: $"id={id}",
+            outcome: "ok");
         _ = _persistence?.SaveAsync(_cronJobs.Values);
         return true;
     }
@@ -235,6 +251,10 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             return false;
         }
         id = newId;
+        PublishSchedulingDecision(
+            decision: "scheduling.wakeup.add",
+            context: $"fireAt={fireAt:O} prompt={Truncate(prompt, 40)}",
+            outcome: $"id={newId}");
         return true;
     }
 
@@ -243,9 +263,17 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         if (!_wakeups.TryRemove(id, out _))
         {
             error = $"Unknown wakeup id: {id}";
+            PublishSchedulingDecision(
+                decision: "scheduling.wakeup.remove",
+                context: $"id={id}",
+                outcome: $"error={error}");
             return false;
         }
         error = null;
+        PublishSchedulingDecision(
+            decision: "scheduling.wakeup.remove",
+            context: $"id={id}",
+            outcome: "ok");
         return true;
     }
 
@@ -279,7 +307,20 @@ public sealed class SchedulingRegistry : IAsyncDisposable
     /// <returns>成功注册返回 true;若 id 已存在返回 false(不覆盖旧 job)。</returns>
     public bool AddMonitor(MonitorJob job)
     {
-        return _monitors.TryAdd(job.Id, job);
+        if (!_monitors.TryAdd(job.Id, job))
+        {
+            // id 冲突:不覆盖旧 job,告知调用方
+            PublishSchedulingDecision(
+                decision: "scheduling.monitor.add",
+                context: $"command={Truncate(job.Command, 60)} pattern={job.Pattern ?? "(none)"} bg={job.Background}",
+                outcome: $"id-conflict id={job.Id}");
+            return false;
+        }
+        PublishSchedulingDecision(
+            decision: "scheduling.monitor.add",
+            context: $"command={Truncate(job.Command, 60)} pattern={job.Pattern ?? "(none)"} bg={job.Background}",
+            outcome: $"id={job.Id}");
+        return true;
     }
 
     public MonitorJob? GetMonitor(string id)
@@ -318,8 +359,19 @@ public sealed class SchedulingRegistry : IAsyncDisposable
     /// </summary>
     internal void CancelMonitor(string id)
     {
-        if (!_monitors.TryGetValue(id, out var job) || job is null) return;
+        if (!_monitors.TryGetValue(id, out var job) || job is null)
+        {
+            PublishSchedulingDecision(
+                decision: "scheduling.monitor.cancel",
+                context: $"id={id}",
+                outcome: "not-found");
+            return;
+        }
         try { job.Cts.Cancel(); } catch (ObjectDisposedException) { }
+        PublishSchedulingDecision(
+            decision: "scheduling.monitor.cancel",
+            context: $"id={id}",
+            outcome: "ok");
     }
 
     public bool TryRemoveMonitor(string id, out string? error)
@@ -327,6 +379,10 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         if (!_monitors.TryRemove(id, out var job))
         {
             error = $"Unknown monitor id: {id}";
+            PublishSchedulingDecision(
+                decision: "scheduling.monitor.remove",
+                context: $"id={id}",
+                outcome: $"error={error}");
             return false;
         }
         error = null;
@@ -334,6 +390,10 @@ public sealed class SchedulingRegistry : IAsyncDisposable
         // 顺序参照 SubagentTaskRegistry.DisposeAllAsync
         try { job.Cts.Cancel(); } catch (ObjectDisposedException) { }
         try { job.Dispose(); } catch (ObjectDisposedException) { }
+        PublishSchedulingDecision(
+            decision: "scheduling.monitor.remove",
+            context: $"id={id}",
+            outcome: "ok");
         return true;
     }
 
@@ -442,6 +502,12 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             }
             if (shouldFire)
             {
+                // Phase 14:publish trace BEFORE injector.InjectAsync -- 即使 inject 抛
+                //   (TUI/IPC injector 内部可能 NRE 之类),fire 决策本身已发生,trace 应保留
+                PublishSchedulingDecision(
+                    decision: "scheduling.wakeup.fire",
+                    context: $"id={wakeup.Id} prompt={Truncate(wakeup.Prompt, 40)}",
+                    outcome: "injected");
                 await injector.InjectAsync(wakeup.Prompt, "wakeup", wakeup.Id, ct).ConfigureAwait(false);
                 _wakeups.TryRemove(wakeup.Id, out _);  // one-shot,fire 后删除
             }
@@ -473,6 +539,11 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             }
             if (shouldFire)
             {
+                // Phase 14:publish trace BEFORE injector.InjectAsync -- 同 wakeup.fire 语义
+                PublishSchedulingDecision(
+                    decision: "scheduling.cron.fire",
+                    context: $"id={cron.Id} prompt={Truncate(cron.Prompt, 40)}",
+                    outcome: "injected");
                 await injector.InjectAsync(cron.Prompt, "cron", cron.Id, ct).ConfigureAwait(false);
                 // 持久化更新后的状态
                 _ = _persistence?.SaveAsync(_cronJobs.Values);
@@ -566,5 +637,32 @@ public sealed class SchedulingRegistry : IAsyncDisposable
             // 非法 tz(理论上注册期已拦截)-> 兜底 UTC,避免 tick 抛异常挂 loop
             return TimeZoneInfo.Utc;
         }
+    }
+
+    // ==================== Phase 14: trace 钩子 ====================
+
+    /// <summary>
+    /// 发送调度决策 trace 事件 -- 复用 FrameworkEvent.DecisionRecorded,IpcLoop.ToTraceEvent
+    /// 已映射到 IPC decision_recorded 类型,TracePanel 也走 DecisionRecorded 渲染分支。
+    ///   fire-and-forget:tick loop 不应被 trace 背压阻塞;_trace 为 null 时(测试场景)直接 no-op。
+    /// </summary>
+    private void PublishSchedulingDecision(string decision, string context, string outcome)
+    {
+        if (_trace is null) return;
+        // 不传 ct:即使 SchedulingRegistry 已 Dispose,fire trace 也应尽量送出去
+        _ = _trace.PublishAsync(
+            new FrameworkEvent.DecisionRecorded(
+                Decision: decision,
+                Context: context,
+                Outcome: outcome,
+                DurationMs: 0),
+            CancellationToken.None);
+    }
+
+    /// <summary>截断超长 prompt 用于 trace context -- 避免 buffer 上下文过大。</summary>
+    private static string Truncate(string? s, int maxLen)
+    {
+        if (string.IsNullOrEmpty(s)) return s ?? string.Empty;
+        return s.Length <= maxLen ? s : s.Substring(0, maxLen) + "…";
     }
 }
