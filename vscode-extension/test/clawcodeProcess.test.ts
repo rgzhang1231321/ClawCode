@@ -483,6 +483,148 @@ describe('ClawCodeProcess -- 崩溃恢复', () => {
     });
 });
 
+// ============================================================
+// 多 tab + 历史:sessions_listed 缓存 / getLastSessions / waitForProcessExit / kill
+// ============================================================
+
+describe('ClawCodeProcess -- sessions_listed 缓存(多 tab + 历史)', () => {
+    let mock: MockChildProcess;
+    let proc: ClawCodeProcess;
+
+    beforeEach(() => {
+        mock = new MockChildProcess();
+        proc = new ClawCodeProcess(makeTestOptions(mock));
+    });
+
+    afterEach(async () => {
+        try { await proc.dispose(); } catch { /* swallow */ }
+    });
+
+    it('初始 _lastSessions 是空数组', () => {
+        assert.deepStrictEqual(proc.getLastSessions(), []);
+    });
+
+    it('收到 sessions_listed -> getLastSessions 返回正确数据', () => {
+        proc.start();
+        // 模拟 CLI 推 sessions_listed
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'sessions_listed',
+            sessions: [
+                {
+                    id: 'session-001',
+                    name: 'phase 9 ipc work',
+                    createdAt: '2026-07-20T10:00:00Z',
+                    updatedAt: '2026-07-22T08:00:00Z',
+                    model: 'gpt-4o',
+                    sizeBytes: 4096,
+                },
+                {
+                    id: 'session-002',
+                    name: 'phase 11 scheduling',
+                    createdAt: '2026-07-21T09:00:00Z',
+                    updatedAt: '2026-07-22T07:00:00Z',
+                    model: 'claude-sonnet-4.6',
+                    sizeBytes: 8192,
+                },
+            ],
+        }));
+        const list = proc.getLastSessions();
+        assert.strictEqual(list.length, 2);
+        assert.strictEqual(list[0].id, 'session-001');
+        assert.strictEqual(list[0].name, 'phase 9 ipc work');
+        assert.strictEqual(list[1].model, 'claude-sonnet-4.6');
+    });
+
+    it('再次 list -> 覆盖前一次缓存', () => {
+        proc.start();
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'sessions_listed',
+            sessions: [
+                { id: 'old-1', name: 'old', createdAt: '2026-07-01T00:00:00Z', updatedAt: '2026-07-01T00:00:00Z', model: 'gpt-4o', sizeBytes: 1024 },
+            ],
+        }));
+        assert.strictEqual(proc.getLastSessions().length, 1);
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'sessions_listed',
+            sessions: [
+                { id: 'new-1', name: 'new', createdAt: '2026-07-22T00:00:00Z', updatedAt: '2026-07-22T00:00:00Z', model: 'gpt-4o', sizeBytes: 1024 },
+                { id: 'new-2', name: 'newer', createdAt: '2026-07-22T00:00:00Z', updatedAt: '2026-07-22T00:00:00Z', model: 'gpt-4o', sizeBytes: 1024 },
+            ],
+        }));
+        const list = proc.getLastSessions();
+        assert.strictEqual(list.length, 2);
+        assert.strictEqual(list[0].id, 'new-1');
+    });
+
+    it('getLastSessions 返回只读视图(防止外部误改)', () => {
+        proc.start();
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'sessions_listed',
+            sessions: [
+                { id: 'ro-1', name: 'readonly', createdAt: '2026-07-22T00:00:00Z', updatedAt: '2026-07-22T00:00:00Z', model: 'gpt-4o', sizeBytes: 1024 },
+            ],
+        }));
+        const list = proc.getLastSessions();
+        assert.strictEqual(list.length, 1);
+        // readonly tuple 类型不允许 push(编译期保证,无需运行时验证)
+    });
+});
+
+describe('ClawCodeProcess -- waitForProcessExit / kill(多 tab 关闭路径)', () => {
+    let mock: MockChildProcess;
+    let proc: ClawCodeProcess;
+
+    beforeEach(() => {
+        mock = new MockChildProcess();
+        proc = new ClawCodeProcess(makeTestOptions(mock));
+    });
+
+    afterEach(async () => {
+        try { await proc.dispose(); } catch { /* swallow */ }
+    });
+
+    it('waitForProcessExit:进程已退 -> 立即 resolve', async () => {
+        proc.start();
+        await sleep(10);
+        mock.emitExit(0, null);
+        await sleep(10);
+        // 已退出 -> waitForProcessExit 应该立即 resolve
+        await Promise.race([
+            proc.waitForProcessExit(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 200)),
+        ]);
+        // resolve 了没 reject,验证通过
+    });
+
+    it('waitForProcessExit:进程退出事件触发 -> resolve', async () => {
+        proc.start();
+        await sleep(10);
+        const exitPromise = proc.waitForProcessExit();
+        // 等 50ms 后触发 exit
+        setTimeout(() => mock.emitExit(0, null), 30);
+        await Promise.race([
+            exitPromise,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 500)),
+        ]);
+    });
+
+    it('kill(SIGKILL) -> 进程被 kill', async () => {
+        proc.start();
+        await sleep(10);
+        const result = proc.kill('SIGKILL');
+        assert.strictEqual(result, true);
+        // mock kill 在 SIGKILL 时会自动 emit exit
+        await sleep(20);
+        assert.ok(mock.killed);
+    });
+
+    it('kill -- 无子进程时返回 false', () => {
+        // 未 start() -> child 为 null
+        const result = proc.kill('SIGKILL');
+        assert.strictEqual(result, false);
+    });
+});
+
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }

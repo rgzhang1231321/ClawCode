@@ -28,10 +28,16 @@ import {
  * 把 IpcRequest 序列化成单行 NDJSON。
  * - JSON 紧凑输出(不缩进)
  * - 末尾追加 \n(LF,Windows 上显式写 \n,不依赖 EOL)
+ *
+ * 关键:type 字段必须排在 JSON 第一位。
+ * .NET 的 System.Text.Json 多态反序列化(JsonPolymorphic + TypeDiscriminatorPropertyName)
+ * 在读到非首位 discriminator 时会抛 NotSupportedException("must specify a type discriminator")。
+ * 这里手工把 type 提到首位,保证 C# IpcProtocolReader 能正确分派到 HelloRequest / SendRequest 等。
  */
 export function encodeRequest(req: IpcRequest): string {
-    // 用 JSON.stringify + \n 终止符,不依赖环境 EOL(Node.js 默认是 \n,但显式写出更稳)
-    return JSON.stringify(req) + '\n';
+    const { type, ...rest } = req;
+    const reordered: Record<string, unknown> = { type, ...rest };
+    return JSON.stringify(reordered) + '\n';
 }
 
 // ============================================================
