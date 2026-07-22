@@ -426,9 +426,10 @@ JSON 示例：
 
 ## 4. 事件类 schema（CLI -> 插件，stdout）
 
-事件分两类：
+事件分三类：
 - **请求回执**（`result` / `error`）：带 `id` 字段，关联某个请求
 - **流式事件**（`chunk` / `trace` / `session_saved` / ...）：不带 `id`，CLI 主动推
+- **调度通知**（`wakeup_event`，§4.10）：不带 `id`，由 CLI 调度子系统按 cron / wakeup 到期主动推；fire-and-forget 语义，详见 §9
 
 ### 4.1 hello_ack
 
@@ -859,6 +860,27 @@ JSON 示例：
 {"type":"error","code":"io_error","message":"stdin pipe closed unexpectedly","fatal":true}
 ```
 
+### 4.10 wakeup_event
+
+调度子系统（cron / wakeup）到期时主动推的 fire-and-forget 通知。**不带 `id`**，CLI 不会等待插件 ack，也不自动 enqueue 对应 `send` —— 插件层需主动决定是否把 `prompt` 作为新消息发送。详细触发路径与 fire-and-forget 语义见 §9。
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `type` | string | 是 | 固定 `"wakeup_event"` |
+| `prompt` | string | 是 | 任务到期的 prompt 文本（可能较长，插件侧自行截断显示） |
+| `sourceId` | string | 是 | 任务 ID（`"cron-xxxxxx"` / `"wakeup-xxxxxx"`），用于插件去重或关联已展示条目 |
+| `kind` | string | 是 | 取值 `"cron"` 或 `"wakeup"`，让插件用不同图标 / 颜色区分 |
+
+JSON 示例（cron 到期）：
+```json
+{"type":"wakeup_event","prompt":"每周一早 9 点拉一下上周末的 git log 摘要","sourceId":"cron-a1b2c3","kind":"cron"}
+```
+
+JSON 示例（wakeup 到期）：
+```json
+{"type":"wakeup_event","prompt":"5 分钟后提醒我去看 PR #123","sourceId":"wakeup-d4e5f6","kind":"wakeup"}
+```
+
 ---
 
 ## 5. 错误分级
@@ -1179,6 +1201,74 @@ CLI 监听 stdin EOF（管道关闭）作为隐式 shutdown 信号：
                                 |                 v
                                 --------> [READY] -> exit
 ```
+
+---
+
+## 9. 调度子系统（Scheduling Subsystem）
+
+调度子系统负责托管 cron jobs / wakeups / monitors 三类后台任务，由 `SchedulingRegistry` 中心注册表统一管理。本节聚焦它在 IPC 协议层暴露的契约 —— 即 `wakeup_event` 事件（§4.10）的触发路径与语义。
+
+### 9.1 触发路径
+
+`SchedulingRegistry.TickAsync` 每秒（`PeriodicTimer`）扫描三类任务，对到期的 cron / wakeup 调用注入器发 fire 通知。IPC 宿主用 `IpcAgentInjector`（实现 `IAgentInjector`）把 `(prompt, sourceId, kind)` 包成 `WakeupEventMessage`，经 `IpcProtocolWriter.Write` 同步重载推到 stdout（writer 内部加锁 + flush）。
+
+```
+SchedulingRegistry.TickAsync (1Hz loop)
+  ├─ wakeup 到期 -> IAgentInjector.InjectAsync(prompt, "wakeup", id)
+  └─ cron   到期 -> IAgentInjector.InjectAsync(prompt, "cron",   id)
+                              |
+                              v
+                  IpcAgentInjector.InjectAsync
+                              |
+                              v
+                  IpcProtocolWriter.Write(new WakeupEventMessage(...))
+                              |
+                              v
+                  stdout: {"type":"wakeup_event","prompt":...,"sourceId":...,"kind":...}
+```
+
+源码定位：
+
+- `src/ClawCode.Agents/Scheduling/SchedulingRegistry.cs:423-498` —— `TickAsync` 三段循环（wakeup → cron → monitor cleanup）
+- `src/ClawCode.Host/Ipc/IpcAgentInjector.cs:30-44` —— `InjectAsync` 把 (prompt, kind, sourceId) 包成 `WakeupEventMessage` 推 stdout
+- `src/ClawCode.Host/Ipc/IpcMessageTypes.cs:289` —— `WakeupEventMessage(Prompt, SourceId, Kind)` record 定义
+- `src/ClawCode.Host/Ipc/IpcMessageTypes.cs:161` —— `[JsonDerivedType(typeof(WakeupEventMessage), "wakeup_event")]` 多态注册
+
+> `monitors` **不**走 `wakeup_event` 协议——它由 `MonitorTool` 自己 background poll 拉取 `SchedulingRegistry.TryGetMonitorSnapshot`（`src/ClawCode.Agents/Scheduling/SchedulingRegistry.cs:295-313`），是 tool-internal 路径，不暴露在 IPC 协议层。
+
+### 9.2 fire-and-forget 语义
+
+`wakeup_event` 是**单向通知**，CLI 不会等待插件 ack，也不会自动把 `prompt` 包装成 `send` 推入 agent 流。具体边界：
+
+| 行为 | 是否在协议层 | 说明 |
+|------|--------------|------|
+| CLI 推 `wakeup_event` | 是 | fire 时刻立即推 stdout（一行 NDJSON） |
+| 等待插件 ack | 否 | 没有 `wakeup_event_ack` / `result` 回执 |
+| 自动 enqueue 对应 `send` | 否 | CLI 不会替用户决定是否把 prompt 喂给 agent |
+| 重发 / 重试 | 否 | 推送失败（管道断 / 进程退出中）由 `IpcAgentInjector` try/catch 兜底，仅写 stderr 诊断，不影响后续 tick |
+| 一对一关联 | 否 | 插件可以忽略 / 弹窗 / 主动 send，由插件自己负责；CLI 不维护 wakeup_event 与 send 的对应关系 |
+
+**为什么不做自动注入**：cron / wakeup 任务在 `Phase 6 调度子系统` 之前是同步等待用户后续操作的；自动 enqueue 会越过用户对 `ToolApprovalAgent` 的审批流（见 §6），与现有权限模型冲突。设计原则是"通知 + 用户主动选择"。
+
+### 9.3 插件层决策契约
+
+插件收到 `wakeup_event` 后，应自行决定如何呈现与是否触发 `send`。常见做法（**协议层不强制**，由插件实现选择）：
+
+1. **忽略**：cron 任务用户不希望被打扰时，插件记录 `sourceId` 后直接丢弃。
+2. **弹窗 + 等待用户确认**：VSCode 弹 notification，用户点"查看"才发 `send`。
+3. **自动 send（用户配置允许时）**：插件 settings 里开"auto-resume scheduled prompts"，收到即发 `send`。
+4. **去重**：同一 `sourceId` 重复 fire（如重连后 tick 补发）时，插件按 `sourceId` 去重。
+
+> 协议层**不**假设插件一定会对 `wakeup_event` 做任何反应。插件决策细节参见各插件实现文档（VSCode / TUI）。
+
+### 9.4 协议层不变性
+
+下列边界由协议层保证，**插件可以信赖**：
+
+- `wakeup_event` 顶层 `type` 字段固定为 `"wakeup_event"`，与 `chunk` 流的 `kind` 字段不混淆（见 §4.10 字段表）。
+- `prompt` / `sourceId` / `kind` 三个字段必填；`sourceId` 由 CLI `SchedulingRegistry.GenerateId` 生成（`"cron-xxxxxx"` / `"wakeup-xxxxxx"` 6 位 base36 后缀），插件可作为去重 key。
+- `kind` 取值集合固定为 `{"cron", "wakeup"}`，由 `IpcAgentInjector.InjectAsync` 第二个参数约束。
+- 推 `wakeup_event` 时若 stdout 管道已断，写入会失败但**不**抛（`IpcAgentInjector` 兜底 catch），tick loop 不会因 IO 异常挂掉。
 
 ---
 

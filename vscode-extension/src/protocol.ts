@@ -6,7 +6,7 @@
  *
  * 设计要点(对齐 IpcMessageTypes.cs 注释):
  *   - 请求基类 IpcRequest 用 type 字段做 discriminated union(11 个 type)
- *   - 事件基类 IpcEvent 用 type 字段做 discriminated union(9 个 type)
+ *   - 事件基类 IpcEvent 用 type 字段做 discriminated union(10 个 type)
  *   - chunk / trace 走 union + 子字段模式,字段全可空 -- 跟 C# ChunkEvent / TraceEvent nullable 字段一致
  *   - C# 字段 RequestId 经 CamelCase 转换输出为 wire `requestId`(非 `request_id`)
  *
@@ -37,7 +37,7 @@ export type RequestType =
     | 'compact'
     | 'shutdown';
 
-/** 事件 type 字符串常量(9 个,对齐 IpcEvent JsonDerivedType)。 */
+/** 事件 type 字符串常量(10 个,对齐 IpcEvent JsonDerivedType)。 */
 export type EventType =
     | 'hello_ack'
     | 'chunk'
@@ -47,7 +47,8 @@ export type EventType =
     | 'checkpoint_written'
     | 'compacted'
     | 'result'
-    | 'error';
+    | 'error'
+    | 'wakeup_event';
 
 /** chunk.kind 字符串常量(8 个,对齐 IpcChunkKinds)。 */
 export type ChunkKind =
@@ -394,7 +395,22 @@ export interface ErrorEvent {
     fatal: boolean;
 }
 
-/** 事件 discriminated union(9 个 type)。 */
+/**
+ * §4.10 wakeup_event 事件:调度子系统(cron / wakeup)到期的 fire-and-forget 通知。
+ * 由 IpcAgentInjector 在 SchedulingRegistry.TickAsync 路径上发出,经 IpcProtocolWriter 推到 stdout。
+ * 协议层只负责通知,不带 id,插件收到后自行决定是否 send 出 prompt(详见 docs §9)。
+ */
+export interface WakeupEvent {
+    type: 'wakeup_event';
+    /** 任务到期的 prompt 文本(可能较长,插件侧自行截断显示)。 */
+    prompt: string;
+    /** 任务 ID("cron-xxxxxx" / "wakeup-xxxxxx"),用于插件去重或关联已展示条目。 */
+    sourceId: string;
+    /** 取值 "cron" 或 "wakeup",让插件用不同图标 / 颜色区分。 */
+    kind: 'cron' | 'wakeup' | string;
+}
+
+/** 事件 discriminated union(10 个 type)。 */
 export type IpcEvent =
     | HelloAckEvent
     | ChunkEvent
@@ -404,7 +420,8 @@ export type IpcEvent =
     | CheckpointWrittenEvent
     | CompactedEvent
     | ResultEvent
-    | ErrorEvent;
+    | ErrorEvent
+    | WakeupEvent;
 
 // ============================================================
 // 类型守卫(用于窄化联合类型)

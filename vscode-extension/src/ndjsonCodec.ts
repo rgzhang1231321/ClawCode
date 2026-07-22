@@ -74,6 +74,7 @@ function isKnownEventType(t: unknown): t is EventType {
         'compacted',
         'result',
         'error',
+        'wakeup_event',
     ];
     return known.includes(t as EventType);
 }
