@@ -816,8 +816,10 @@ namespace ClawCode.TUI
                 "error" => $"[[压缩失败: 已保留 {result.Before} 条消息原样]]",
                 _ => $"[[已压缩: {result.Before} → {result.After} 条消息(用 {result.Strategy} 策略)]]",
             };
-            lock (ConsoleGate.Sync)
-                AnsiConsole.MarkupLine("[grey]{0}[/]", Markup.Escape(msg));
+            // Phase 13:走 _display.RenderSystemInfo 而非 AnsiConsole.MarkupLine --
+            //   Spectre.Console 不写 Console.Out,测试无法用 Console.SetOut 拦截。
+            //   TestChatDisplay.RenderSystemInfo override 记录 RenderCalls,测试断言走它。
+            _display.RenderSystemInfo(msg);
         }
 
         // ============== Phase C:决策追踪 /checkpoint ==============

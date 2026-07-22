@@ -307,31 +307,22 @@ namespace ClawCode.Tests.Tui
             // 2) 喂 3 条:① 触发 session 创建 ② /compact ③ /exit
             display.EnqueueInputs("hello", "/compact", "/exit");
 
-            // 3) 抓 stdout:HandleCompactAsync 走 AnsiConsole.MarkupLine 直接打印(不走 _display)
-            //   /compact 的语义是 ChatLoop 直接打一行文本,不是 render 方法 —— 必须 redirect Console.Out
-            var origOut = Console.Out;
-            var sb = new System.Text.StringBuilder();
-            using var sw = new StringWriter(sb);
-            Console.SetOut(sw);
-            try
-            {
-                await RunAndDispose(loop);
-            }
-            finally
-            {
-                Console.SetOut(origOut);
-            }
-            var capturedOut = sb.ToString();
+            // 3) Phase 13:HandleCompactAsync 改走 _display.RenderSystemInfo(msg),
+            //   TestChatDisplay override 记录 RenderCalls -- 不再用 Console.SetOut 兜底
+            await RunAndDispose(loop);
 
             // 4) 断言:SessionStarted 发了 + /compact 打了 "off" 提示
-            //   Off 模式: "[[压缩已禁用(summarization=off)—— 编辑 appsettings.json 改 summarization 字段启用]]"
+            //   RenderSystemInfo 第一个 string 参数就是 msg 原文
             var events = trace.ReadAllPublished();
             Assert.Contains(events, e => e is FrameworkEvent.SessionStarted);
 
-            // ChatLoop 直接 AnsiConsole 输出,转义后含 "压缩已禁用" / "summarization=off"
-            //   (Markup.Escape 把 [.../] 当字面量输出)
-            Assert.Contains("压缩已禁用", capturedOut);
-            Assert.Contains("summarization=off", capturedOut);
+            var systemInfoCalls = display.RenderCalls
+                .Where(c => c.Method == "RenderSystemInfo")
+                .ToList();
+            Assert.NotEmpty(systemInfoCalls);
+            var compactMsg = systemInfoCalls[0].Arg as string ?? "";
+            Assert.Contains("压缩已禁用", compactMsg);
+            Assert.Contains("summarization=off", compactMsg);
 
             // 5) SendAsync 一次 → 至少 1 个 chat.Calls
             Assert.NotEmpty(chat.Calls);

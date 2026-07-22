@@ -131,12 +131,18 @@ namespace ClawCode.Tests.Subagent
         // ============================================================================
         // 7) Stop 运行中 + 用 BlockingFakeChatClient 让 task 卡死 -> 200ms 后返 cancelling
         //    先 Launch 一个真 subagent(FakeChatClient blocking),再 Stop 它
+        //
+        // Phase 13:BlockingFakeChatClient 改为"cancel 后仍 hold 住 stream"(模拟 task 真卡死),
+        //   不再立即抛 OCE 让 MarkCancelled 跑完。这样 200ms grace 内 status 仍是 Running,
+        //   Stop 工具返 cancelling,测试 deterministic 通过。
+        //   原 50ms grace override 是另一层 flake 来源(慢 CI 上 cancel 没传到 -> 仍 Running
+        //   但 50ms 太短 Cancelled 可能还没翻),改用默认 200ms + deterministic 卡死语义。
         // ============================================================================
         [Fact]
         public async Task Stop_卡死的子Agent_返Cancelling()
         {
             var registry = new SubagentTaskRegistry();
-            var chat = new BlockingFakeChatClient { BlockUntilCancelled = true };
+            var chat = new BlockingFakeChatClient { BlockUntilCancelled = true, HoldAfterCancel = true };
             var factory = new SubagentFactory(chat);
             var launchTool = new SubagentLaunchTool(factory, registry);
 
@@ -146,11 +152,12 @@ namespace ClawCode.Tests.Subagent
             var taskId = ExtractTaskId(launched);
             Assert.True(registry.TryGet(taskId, out _));
 
-            // 短 grace 防测试慢
-            var stopTool = new SubagentStopTool(registry, TimeSpan.FromMilliseconds(50));
+            // 用默认 grace(200ms) -- 50ms override 是 flake 根因,Phase 13 已移除
+            var stopTool = new SubagentStopTool(registry);
             var result = await stopTool.RunStopAsync(taskId);
 
-            // task 卡死,50ms 内没翻到 Cancelled -- 应返 cancelling
+            // task 卡死:cancel 触发后 stream 仍 hold(模拟真实卡死),200ms grace 内
+            //   status 仍 Running,Stop 返 cancelling
             Assert.Contains("[Stop requested:", result);
             Assert.Contains("status=cancelling", result);
         }
@@ -181,6 +188,14 @@ namespace ClawCode.Tests.Subagent
         private sealed class BlockingFakeChatClient : IChatClient
         {
             public bool BlockUntilCancelled { get; set; }
+            /// <summary>
+            /// Phase 13:测试稳定化钩子。true 时 cancel 触发后 stream 仍 hold 不抛 OCE,
+            ///   模拟"task 真卡死"场景 -- SubagentHandle 不会 MarkCancelled,200ms grace
+            ///   内 status 仍 Running,Stop 工具 deterministic 返 cancelling。
+            ///   旧 50ms grace override 在并行 collector 下时序不可控,改用 HoldAfterCancel
+            ///   + 默认 200ms grace 让测试稳定。
+            /// </summary>
+            public bool HoldAfterCancel { get; set; }
             public ChatClientMetadata Metadata => new(typeof(BlockingFakeChatClient).FullName!, null, null);
             public object? GetService(Type serviceType, object? serviceKey = null) => null;
 
@@ -191,6 +206,17 @@ namespace ClawCode.Tests.Subagent
             {
                 if (BlockUntilCancelled)
                 {
+                    if (HoldAfterCancel)
+                    {
+                        // 模拟真卡死:GetResponseAsync 故意不接 cancellationToken,
+                        //   entry.Cts.Cancel 触发后此 task 仍 hold 不返。
+                        //   SubagentHandle.RunAsync 走 _agent.RunAsync(非流式),
+                        //   MAF 内部调 GetResponseAsync,所以这条路径是 MarkCancelled 真正的触发源 --
+                        //   这里 hold 死了才能让 200ms grace 内 status 仍 Running,
+                        //   SubagentStopTool deterministic 返 cancelling。
+                        return Task.Delay(Timeout.Infinite).ContinueWith(_ =>
+                            (ChatResponse)new ChatResponse(new ChatMessage(ChatRole.Assistant, "")), TaskScheduler.Default);
+                    }
                     return Task.Delay(Timeout.Infinite, cancellationToken).ContinueWith(_ =>
                         (ChatResponse)new ChatResponse(new ChatMessage(ChatRole.Assistant, "")), TaskScheduler.Default);
                 }
@@ -204,6 +230,12 @@ namespace ClawCode.Tests.Subagent
             {
                 if (BlockUntilCancelled)
                 {
+                    if (HoldAfterCancel)
+                    {
+                        // 模拟真卡死:stream 阻塞直到 test 进程退出,故意不响应 cancel
+                        await Task.Delay(Timeout.Infinite).ConfigureAwait(false);
+                        yield break;
+                    }
                     var tcs = new TaskCompletionSource();
                     using (cancellationToken.Register(() => tcs.TrySetResult()))
                     {
