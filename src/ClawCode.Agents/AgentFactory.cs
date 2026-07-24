@@ -208,16 +208,15 @@ namespace ClawCode.Agents
                 WarnOnChatHistoryProviderConflict = true,
                 ThrowOnChatHistoryProviderConflict = true,
 
-                // -- 实验性功能:全关 --
+                // -- 1.14 起 graduate 出 experimental,不再需要 #pragma MAAI001 --
                 // RequirePerServiceCallChatHistoryPersistence: 工具调用每轮都持久化(默认 false,在 run 结束持久化)
                 // EnableMessageInjection: 允许工具在 function 循环里注入消息(默认 false)
-                // EnableNonApprovalRequiredFunctionBypassing: 绕过不需要审批的工具(默认 false)
-                // 1.13 标了 [Experimental(MAAI001)],显式设默认值也要压制告警
-#pragma warning disable MAAI001
+                // DisableApprovalNotRequiredFunctionBypassing: 关闭"绕过不需要审批的工具"装饰器(默认 false,即默认启用绕过装饰器)
+                //   注:语义反转 -- 1.13 的 EnableNonApprovalRequiredFunctionBypassing=false(不启用绕过)
+                //   等价于 1.15 的 DisableApprovalNotRequiredFunctionBypassing=false(不关闭绕过),行为不变
                 RequirePerServiceCallChatHistoryPersistence = false,
                 EnableMessageInjection = false,
-                EnableNonApprovalRequiredFunctionBypassing = false,
-#pragma warning restore MAAI001
+                DisableApprovalNotRequiredFunctionBypassing = false,
 
             };
 
@@ -264,12 +263,11 @@ namespace ClawCode.Agents
             var finalAgent = (Microsoft.Agents.AI.AIAgent)innerAgent;
             if (_permissions is not null && HasApprovalRequiredTools(agentConfig.Tools))
             {
-#pragma warning disable MAAI001  // ToolApprovalAgent 标 [Experimental],跟其它实验字段同款 #pragma 抑制
+                // 1.14 起 ToolApprovalAgent graduate 出 experimental,不再需要 #pragma MAAI001
                 finalAgent = new ToolApprovalAgent(innerAgent, new ToolApprovalAgentOptions
                 {
                     AutoApprovalRules = BuildAutoApprovalRules(),
                 });
-#pragma warning restore MAAI001
             }
 
             return new ClawCode(finalAgent, agentConfig, _trace, _approvalCallback, summarization, BuildCompactionStrategy(summarization, maxTokens), _permissions, todoStore: _todoStore);
@@ -358,7 +356,7 @@ namespace ClawCode.Agents
         //     Deny   -> false (ToolApprovalRequestContent 流出,但 ClawCode 在 InputRequest 阶段自动拒,不问用户)
         //     Ask    -> false (流出 ToolApprovalRequestContent,ClawCode yield InputRequest 等用户决定)
         //   抽参逻辑跟 Phase Y4 BashTool 同款(Bash/PowerShell/RunScript 抽 command,Write/Edit 抽 path)
-        private Func<FunctionCallContent, ValueTask<bool>>[] BuildAutoApprovalRules()
+        private Func<ToolAutoApprovalRuleContext, ValueTask<bool>>[] BuildAutoApprovalRules()
         {
             if (_permissions is null)
             {
@@ -367,7 +365,7 @@ namespace ClawCode.Agents
             var evaluate = _permissions;
             return
             [
-                fcc => new ValueTask<bool>(EvaluateForTool(fcc, evaluate) == CommandVerdict.Allow),
+                ctx => new ValueTask<bool>(EvaluateForTool(ctx.FunctionCallContent, evaluate) == CommandVerdict.Allow),
             ];
         }
 

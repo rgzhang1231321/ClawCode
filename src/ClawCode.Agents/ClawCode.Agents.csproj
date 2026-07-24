@@ -10,10 +10,10 @@
   <ItemGroup>
     <!-- MAF = Microsoft Agents Framework,新版叫 Microsoft.Agents.AI -->
     <PackageReference Include="HtmlAgilityPack" Version="1.12.4" />
-    <PackageReference Include="Microsoft.Agents.AI" Version="1.13.0" />
-    <PackageReference Include="Microsoft.Agents.AI.Abstractions" Version="1.13.0" />
+    <PackageReference Include="Microsoft.Agents.AI" Version="1.15.0" />
+    <PackageReference Include="Microsoft.Agents.AI.Abstractions" Version="1.15.0" />
     <!-- Phase 1.2 MAF Workflows:AgentWorkflowBuilder / Workflow / InProcessExecution / StreamingRun -->
-    <PackageReference Include="Microsoft.Agents.AI.Workflows" Version="1.13.0" />
+    <PackageReference Include="Microsoft.Agents.AI.Workflows" Version="1.15.0" />
     <!-- M.E.AI 是 LLM 抽象层: IChatClient / ChatMessage / AIFunction -->
     <PackageReference Include="Microsoft.Extensions.AI" Version="10.7.0" />
     <!-- OpenAI 协议客户端 (DeepSeek/Moonshot/vllm 都兼容) -->

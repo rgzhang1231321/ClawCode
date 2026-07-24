@@ -49,7 +49,7 @@
     <!-- Phase 7B:TUI 接 Microsoft.Agents.AI 拿 ToolApprovalRequestContentExtensions 扩展方法
          (CreateAlwaysApproveToolResponse / CreateAlwaysApproveToolWithArgumentsResponse),
          让 ReadApprovalAsync 能把 standing rule 写到 ToolApprovalState.Rules。 -->
-    <PackageReference Include="Microsoft.Agents.AI" Version="1.13.0" />
+    <PackageReference Include="Microsoft.Agents.AI" Version="1.15.0" />
   </ItemGroup>
 
 </Project>

@@ -167,12 +167,10 @@ namespace ClawCode.Agents.Subagent
                 WarnOnChatHistoryProviderConflict = true,
                 ThrowOnChatHistoryProviderConflict = true,
 
-                // 实验性功能全关
-#pragma warning disable MAAI001
+                // 1.14 起 graduate 出 experimental,不再需要 #pragma MAAI001
                 RequirePerServiceCallChatHistoryPersistence = false,
                 EnableMessageInjection = false,
-                EnableNonApprovalRequiredFunctionBypassing = false,
-#pragma warning restore MAAI001
+                DisableApprovalNotRequiredFunctionBypassing = false,
             };
 
             // 5. FunctionInvocation pipeline + MaxIterations 截断
