@@ -18,6 +18,8 @@ import * as vscode from 'vscode';
 import { ChildProcess } from 'node:child_process';
 import { ClawCodeProcess } from './clawcodeProcess';
 import { ChatViewProvider, WebviewInbound } from './chatViewProvider';
+import { HelloRequest, PROTOCOL_VERSION } from './protocol';
+import { nextRequestId } from './ndjsonCodec';
 
 /** 启动 panel 需要的 CLI 解析结果(避免每个 panel 重复读 config)。 */
 export interface ResolvedCli {
@@ -68,9 +70,9 @@ export class ChatPanel implements vscode.Disposable {
             logger: opts.outputChannel,
             ...(opts.resolved.spawnFn ? { spawnFn: opts.resolved.spawnFn } : {}),
         });
-        // 2) 创建独立 viewProvider + 绑 process
-        this.viewProvider = new ChatViewProvider(opts.extensionUri);
-        this.viewProvider.bindProcess(this.process);
+        this._outputChannel.appendLine(`[chatPanel:${this.id}] process created, executable=${opts.resolved.path}`);
+        // 2) 创建独立 viewProvider(只为复用 buildHtml / handleWebviewMessage / handleChunk / handleWakeupEvent)
+        this.viewProvider = new ChatViewProvider(opts.extensionUri, opts.outputChannel);
         // 3) 创建 webview panel
         const nonce = generateNonce();
         const mediaDir = vscode.Uri.joinPath(opts.extensionUri, 'media');
@@ -85,19 +87,55 @@ export class ChatPanel implements vscode.Disposable {
                 localResourceRoots: [mediaDir],
             },
         );
+        // 跟 activitybar 图标保持一致(package.json: media/claw-icon.svg)
+        this.panel.iconPath = vscode.Uri.joinPath(opts.extensionUri, 'media', 'claw-icon.svg');
         this.panel.webview.html = this.viewProvider.buildHtmlFor(nonce, this.panel.webview, mediaDir);
         // 4) 双向绑定消息:webview -> host 走 ChatViewProvider.handleWebviewMessage
         const msgDisposable = this.panel.webview.onDidReceiveMessage(
             (msg: WebviewInbound) => { void this.viewProvider.handleWebviewMessage(msg); },
         );
+        // 4.5) 关键:viewProvider.bindProcess 会订阅 process 事件 + 调 viewProvider.postMessage。
+        //   postMessage 在 viewProvider 内部会查 this.view / this.panelWebview,默认都 null。
+        //   setPanelWebview 把 panel.webview 存进 viewProvider,让 postMessage 能正确路由。
+        //   顺序:先 bindProcess,再 setPanelWebview(setPanelWebview 内部会推一次当前 state)
+        this.viewProvider.bindProcess(this.process);
+        this.viewProvider.setPanelWebview(this.panel);
         // 5) panel dispose -> self dispose
         this.panel.onDidDispose(() => {
+            this._outputChannel.appendLine(`[chatPanel:${this.id}] panel dispose event fired`);
             msgDisposable.dispose();
             void this.dispose();
         });
         // 6) 启动 process
         this.process.start();
-        this._outputChannel.appendLine(`[chatPanel:${this.id}] created`);
+        this._outputChannel.appendLine(`[chatPanel:${this.id}] process.start() called, panel created`);
+        // 7) hello 握手 -- 跟 sidebar 路径(extension.ts:handshake)对齐。
+        //   start() 只 spawn 子进程把状态设为 'starting';不发 hello 的话 CLI 一直在 stdin 等,
+        //   永远不回 hello_ack,状态卡在 starting,webview 永远显示"启动中"。
+        void this.handshake();
+    }
+
+    /**
+     * hello 握手 -- 跟 extension.ts:handshake 对齐。
+     * 必须在 process.start() 之后调,否则 CLI 子进程一直等 stdin,状态停在 'starting'。
+     * 失败不抛 -- 由 stateChanged/crashed 事件让 webview 感知。
+     */
+    private async handshake(): Promise<void> {
+        const ext = vscode.extensions.getExtension('clawcode.clawcode');
+        const clientVersion = (ext?.packageJSON as { version?: string } | undefined)?.version ?? '0.0.0-dev';
+        const req: HelloRequest = {
+            id: nextRequestId('hello'),
+            type: 'hello',
+            protocolVersion: PROTOCOL_VERSION,
+            clientVersion,
+            clientCapabilities: {},
+        };
+        try {
+            await this.process.send(req);
+            this._outputChannel.appendLine(`[chatPanel:${this.id}] hello_ack received`);
+        } catch (err) {
+            this._outputChannel.appendLine(`[chatPanel:${this.id}] handshake failed: ${(err as Error).message}`);
+        }
     }
 
     /**

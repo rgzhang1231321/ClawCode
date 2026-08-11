@@ -205,7 +205,7 @@ function updateStatusBarPanelCount(): void {
 /**
  * 创建 ClawCodeProcess,按 configuration 注入。
  *   - clawcode.executablePath:CLI 可执行文件路径(默认 'clawcode')
- *   - clawcode.requestTimeoutMs:单请求超时(默认 60000)
+ *   - clawcode.requestTimeoutMs:单请求超时(默认 300000 = 5 分钟)
  *   - ApiKey 通过环境变量透传(不在 settings 里出现)
  *
  * Phase 7:走 resolveClawCodeExecutable 校验路径 -- 文件不存在 / PATH 找不到时弹友好提示,
@@ -214,7 +214,7 @@ function updateStatusBarPanelCount(): void {
 function createProcess(): ClawCodeProcess | null {
     const config = vscode.workspace.getConfiguration('clawcode');
     const configuredPath = config.get<string>('executablePath', 'clawcode');
-    const requestTimeoutMs = config.get<number>('requestTimeoutMs', 60_000);
+    const requestTimeoutMs = config.get<number>('requestTimeoutMs', 300_000);
     const restartMax = config.get<number>('restartMaxAttempts', 3);
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
@@ -265,7 +265,7 @@ function createProcess(): ClawCodeProcess | null {
 function getResolvedCli(): ResolvedCli {
     const config = vscode.workspace.getConfiguration('clawcode');
     const configuredPath = config.get<string>('executablePath', 'clawcode');
-    const requestTimeoutMs = config.get<number>('requestTimeoutMs', 60_000);
+    const requestTimeoutMs = config.get<number>('requestTimeoutMs', 300_000);
     const restartMax = config.get<number>('restartMaxAttempts', 3);
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const resolved = resolveClawCodeExecutable({

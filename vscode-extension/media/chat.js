@@ -34,6 +34,7 @@ const vscode = acquireVsCodeApi();
 // DOM 引用
 const messagesEl = document.getElementById('messages');
 const statusEl = document.getElementById('status');
+const statusProgressEl = document.getElementById('statusProgress');
 const contextStatusEl = document.getElementById('contextStatus');
 const inputEl = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
@@ -45,6 +46,27 @@ const composerEl = document.getElementById('composer');
 // 状态
 let currentAgentMsgEl = null; // 当前 agent 消息气泡(用于流式追加)
 let isStreaming = false;       // 是否正在流式输出中
+
+/*
+ * 流式进度反馈状态机 -- 让用户看到"对话在动"。
+ *
+ * 三重信号(对齐主流聊天工具 / Claude Code / Cursor):
+ *   1) #statusProgress 进度条(2px,横向循环滑动,CSS animation,无需 JS)
+ *   2) #status 文字("🤔 思考中... 3s" / "✍️ 生成中... 12s · 5 块")
+ *   3) agent 消息气泡的 .msg-agent-streaming::after ▋ 闪烁光标(已存在)
+ *
+ * 状态变量:
+ *   - streamStartAt:本轮 send 起始时间戳(用于计算已等待秒数)
+ *   - streamChunkCount:本轮已收到的 text/reasoning chunk 数(用于显示进度)
+ *   - hasFirstTextChunk:false = 思考中(LLM 还没产出第一个 text token),
+ *                          true = 生成中(已有 token 进来,显示"生成中")
+ *   - streamTimerId:setInterval id(200ms 刷新一次文字)
+ *
+ * 反模式:
+ *   - 不要在 usage chunk 里覆盖状态文字(usage 只是 token 摘要,会让进度条消失感)
+ *   - 不要在 input 框做加载动画(已经 disabled 反馈足够,加 spinner 反而乱)
+ *   - 不要把进度条做得太显眼(2px 高刚刚好,不抢消息内容)
+ */
 
 // Phase 5:审批卡片状态 -- requestId -> { cardEl, status }
 // status: 'pending' | 'approved' | 'denied' | 'error'
@@ -144,12 +166,8 @@ window.addEventListener('message', (event) => {
             onWakeupBanner(msg.evt);
             break;
         case 'session_loaded':
-            // 用户在 QuickPick 选了历史会话并 resume 成功 -> 清空消息区 + 提示已加载
-            messagesEl.innerHTML = '';
-            currentAgentMsgEl = null;
-            approvalCards.clear();
-            const name = msg.name ? ` (${msg.name})` : '';
-            appendInfoMessage(`已加载会话 ${msg.sessionId.slice(0, 12)}${name}`);
+            // 用户在 QuickPick 选了历史会话并 resume 成功 -> 清空消息区 + 渲染历史消息
+            renderResumedSession(msg);
             break;
         default:
             console.warn('[ClawCode chat.js] unknown message:', msg);
@@ -197,13 +215,23 @@ function onContextStatus(text, selectionText) {
 }
 
 function updateStatus(state) {
-    statusEl.textContent = stateLabel(state);
     statusEl.className = `status-${state}`;
-    // 输入可用性:只有 ready 状态才允许发送
+    // 按钮可用性:只有 ready 状态才允许发送/操作历史/重置
+    // - 修复 process state=starting 时点"历史"按钮触发 not_ready reject 的 bug
+    // - cancel 按钮特殊:仅在流式输出中可用(跟之前一致)
+    // - sendBtn / inputEl / historyBtn / resetBtn 在 ready 前必须 disabled,避免未握手完成就触发 IPC
     const canSend = state === 'ready' && !isStreaming;
     inputEl.disabled = !canSend;
     sendBtn.disabled = !canSend;
     cancelBtn.disabled = !isStreaming;
+    if (historyBtn) historyBtn.disabled = !canSend;
+    if (resetBtn) resetBtn.disabled = !canSend;
+    // 流式生成中:状态文字由 writeStreamStatus 管,不要让 process state 覆盖
+    // 例:用户在等 chunk 时,host 推 'ready' 事件不应让 #status 回到"已就绪"
+    if (isStreaming) {
+        return;
+    }
+    statusEl.textContent = stateLabel(state);
 }
 
 function stateLabel(state) {
@@ -228,6 +256,9 @@ function onHelloAck(snapshot) {
 
 function onChunk(chunk) {
     if (!chunk || typeof chunk !== 'object') return;
+    // 推进流式进度反馈(必须在 switch 之前,确保 usage 也能触发 timer 重置?)
+    // 注:noteStreamChunk 内部已经做了 isStreaming 守卫 + kind 白名单
+    noteStreamChunk(chunk.kind);
     switch (chunk.kind) {
         case 'text':
             ensureAgentMsg();
@@ -239,8 +270,8 @@ function onChunk(chunk) {
             appendText(currentAgentMsgEl, `_[思考] ${chunk.content || ''}_\n`);
             break;
         case 'usage':
-            // 在状态条显示 token 用量
-            statusEl.textContent = `tokens: in=${chunk.inputTokens ?? '?'} out=${chunk.outputTokens ?? '?'} total=${chunk.totalTokens ?? '?'}`;
+            // usage chunk 不写 #status -- 避免覆盖进度文字
+            // 进度反馈由 setStreaming + writeStreamStatus 管着,跟 usage 互不干扰
             break;
         case 'tool_call':
             // Phase 5:不再用纯文本展示,改由 tool_call_card 消息渲染卡片
@@ -597,6 +628,70 @@ function appendInfoMessage(text) {
     scrollToBottom();
 }
 
+/**
+ * 历史会话恢复:清空消息区 + 渲染历史消息 + 顶部加"已加载"提示。
+ *
+ * 渲染策略:
+ *   - role=user    -> 复用 .msg.msg-user(与新发用户消息视觉一致)
+ *   - role=assistant -> 复用 .msg.msg-agent(与 agent 流式输出视觉一致)
+ *   - role=system / tool / other -> 用 .msg.msg-info 灰条展示
+ *   - 内容用 textContent(防 XSS);空白内容跳过(空消息占位无意义)
+ *
+ * 反模式:
+ *   - 不要用 innerHTML(用户可能粘贴了 HTML 片段,直接当文本展示更安全)
+ *   - 不要调用 ensureAgentMsg()(它会创建新的 streaming 元素,跟静态历史渲染冲突)
+ *   - 不在最后追加 "已加载" 信息后,自动 focus input(让用户自己点输入框)
+ *
+ * 没有 messages 字段时(例如新会话路径)走回退:只显示 "已加载会话 xxx"。
+ */
+function renderResumedSession(msg) {
+    // 1) 清空(对齐 postReset 的清理范围)
+    messagesEl.innerHTML = '';
+    currentAgentMsgEl = null;
+    approvalCards.clear();
+    // 2) 顶部 "已加载会话" 提示
+    const idText = (msg.sessionId || '').slice(0, 12);
+    const nameText = msg.name ? ` (${msg.name})` : '';
+    appendInfoMessage(`已加载会话 ${idText}${nameText}`);
+    // 3) 渲染历史消息(无 messages 或空数组 -> 只显示提示即可)
+    if (!msg.messages || !Array.isArray(msg.messages) || msg.messages.length === 0) {
+        return;
+    }
+    msg.messages.forEach((m) => {
+        if (!m || typeof m !== 'object') return;
+        const text = typeof m.content === 'string' ? m.content : '';
+        if (!text) return; // 跳过空白消息
+        switch (m.role) {
+            case 'user': {
+                const div = document.createElement('div');
+                div.className = 'msg msg-user';
+                div.textContent = text;
+                messagesEl.appendChild(div);
+                break;
+            }
+            case 'assistant': {
+                const div = document.createElement('div');
+                div.className = 'msg msg-agent';
+                div.textContent = text;
+                messagesEl.appendChild(div);
+                break;
+            }
+            default: {
+                // system / tool / other -- 用 info 灰条展示,带角色前缀便于辨识
+                const roleLabel = m.role || 'other';
+                const div = document.createElement('div');
+                div.className = 'msg msg-info';
+                div.textContent = `[${roleLabel}] ${text}`;
+                messagesEl.appendChild(div);
+                break;
+            }
+        }
+    });
+    // 4) 历史消息渲染完,加一个分隔提示(让用户视觉上区分"历史"和"新发")
+    appendInfoMessage('— 以上为历史消息 —');
+    scrollToBottom();
+}
+
 function appendErrorMessage(text) {
     const div = document.createElement('div');
     div.className = 'msg msg-error';
@@ -613,20 +708,112 @@ function finishStreaming() {
     setStreaming(false);
 }
 
+// 流式进度反馈状态变量
+let streamStartAt = 0;
+let streamChunkCount = 0;
+let hasFirstTextChunk = false;
+let streamTimerId = null;
+
+// 流式进度文案更新间隔(200ms,够流畅又不耗 CPU)
+const STREAM_TICK_MS = 200;
+
 function setStreaming(streaming) {
     isStreaming = streaming;
     if (streaming) {
+        // 进入 streaming:启动进度反馈(进度条 + 状态文字 + 计时器)
+        startStreamProgress();
         cancelBtn.disabled = false;
         sendBtn.disabled = true;
         inputEl.disabled = true;
+        // streaming 期间不允许切会话/重置(避免打断当前 LLM 调用)
+        if (historyBtn) historyBtn.disabled = true;
+        if (resetBtn) resetBtn.disabled = true;
     } else {
+        // 退出 streaming:关闭进度反馈
+        stopStreamProgress();
         cancelBtn.disabled = true;
-        // 只有 ready 状态才允许再次发送
+        // 只有 ready 状态才允许再次发送 / 切历史 / 重置
         if (statusEl.classList.contains('status-ready')) {
             sendBtn.disabled = false;
             inputEl.disabled = false;
+            if (historyBtn) historyBtn.disabled = false;
+            if (resetBtn) resetBtn.disabled = false;
             inputEl.focus();
         }
+    }
+}
+
+/**
+ * 启动流式进度反馈:显示进度条 + 重置状态变量 + 启动 200ms 计时器。
+ * 调用时机:setStreaming(true) / 用户点发送按钮。
+ */
+function startStreamProgress() {
+    streamStartAt = Date.now();
+    streamChunkCount = 0;
+    hasFirstTextChunk = false;
+    // 显示进度条
+    if (statusProgressEl) statusProgressEl.hidden = false;
+    // 立即写一次文字(0s,免得用户看到空白)
+    writeStreamStatus();
+    // 启动 200ms 计时器刷新已等待秒数
+    if (streamTimerId !== null) {
+        clearInterval(streamTimerId);
+    }
+    streamTimerId = setInterval(writeStreamStatus, STREAM_TICK_MS);
+    if (typeof streamTimerId.unref === 'function') streamTimerId.unref();
+}
+
+/**
+ * 停止流式进度反馈:隐藏进度条 + 清计时器 + 恢复 #status 文字到 process state。
+ *
+ * 注意:状态文字恢复依赖 statusEl 上挂的 status-XXX class(由 updateStatus 写入)。
+ * 不能在 setStreaming(false) 之前调,否则 updateStatus 因为 isStreaming=true 会跳过文字。
+ */
+function stopStreamProgress() {
+    if (statusProgressEl) statusProgressEl.hidden = true;
+    if (streamTimerId !== null) {
+        clearInterval(streamTimerId);
+        streamTimerId = null;
+    }
+    // 从 className 推回 process state,刷新文字
+    const m = statusEl.className.match(/status-(\w+)/);
+    if (m) {
+        statusEl.textContent = stateLabel(m[1]);
+    }
+}
+
+/**
+ * 写当前流式状态到 #status(计时器每 200ms + 收 chunk 时调用)。
+ *
+ * 文案分两阶段:
+ *   - 思考中(还没收到第一个 text chunk):🤔 思考中... Xs
+ *   - 生成中(已收到 text chunk):✍️ 生成中... Xs · N 块
+ *
+ * 故意只显示"块"数(不显示字符数 / token 数 -- 那需要另外统计,容易跳变),
+ * 够用就好。token 数仍由 usage chunk 单独发(toggle 覆盖会丢失,这里不抢)。
+ */
+function writeStreamStatus() {
+    const elapsed = Math.max(0, Math.floor((Date.now() - streamStartAt) / 1000));
+    if (hasFirstTextChunk) {
+        statusEl.textContent = `✍️ 生成中... ${elapsed}s · ${streamChunkCount} 块`;
+    } else {
+        statusEl.textContent = `🤔 思考中... ${elapsed}s`;
+    }
+}
+
+/** chunk 处理回调 -- 用来推进"已生成 N 块"计数 + 切到生成中文案。 */
+function noteStreamChunk(kind) {
+    if (!isStreaming) return;
+    // 只统计 text / reasoning(用户可见的"内容"块)
+    // tool_call / tool_result / usage 不算(它们是元数据,不该覆盖进度)
+    if (kind === 'text' || kind === 'reasoning') {
+        if (kind === 'text' && !hasFirstTextChunk) {
+            // 第一个 text chunk 到达:从"思考中"切到"生成中"
+            hasFirstTextChunk = true;
+        }
+        streamChunkCount += 1;
+        // 立即刷新一次文字(不等 200ms 计时器,降感知延迟)
+        writeStreamStatus();
     }
 }
 

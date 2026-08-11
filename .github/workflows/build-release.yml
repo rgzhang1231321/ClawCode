@@ -1,0 +1,82 @@
+name: Build and Release ClawCode
+
+on:
+  push:
+    branches: [ main, master, dev ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    strategy:
+      matrix:
+        configuration: [ Release ]
+        platform: [ 'win-x64', 'win-arm64' ]
+
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        fetch-depth: 0
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Restore dependencies
+      run: dotnet restore
+
+    - name: Build
+      run: dotnet build --configuration Release --no-restore
+
+    - name: Run tests
+      run: dotnet test --configuration Release --no-build --verbosity normal
+
+    - name: Publish ${{ matrix.platform }}
+      run: |
+        dotnet publish src/ClawCode.TUI/ClawCode.TUI.csproj `
+          -c Release `
+          -o ./publish/${{ matrix.platform }} `
+          --self-contained `
+          -r ${{ matrix.platform }} `
+          "/p:PublishReadyToRun=true"
+
+    - name: Create portable archive ${{ matrix.platform }}
+      run: |
+        7z a -tzip "ClawCode-${{ matrix.platform }}-${{ github.run_id }}.zip" "./publish/${{ matrix.platform }}/*"
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: ClawCode-${{ matrix.platform }}
+        path: publish/${{ matrix.platform }}/
+        retention-days: 30
+
+    - name: Upload portable archive
+      uses: actions/upload-artifact@v3
+      with:
+        name: ClawCode-${{ matrix.platform }}-portable
+        path: "ClawCode-${{ matrix.platform }}-*.zip"
+        retention-days: 30
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - uses: actions/download-artifact@v3
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v1
+      with:
+        files: |
+          ClawCode-*-portable/*
+        draft: false
+        prerelease: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

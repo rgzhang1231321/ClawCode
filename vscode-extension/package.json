@@ -91,6 +91,13 @@
       "editor/title/bar": [
         {
           "command": "clawcode.openInNewTab",
+          "when": "true",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "clawcode.openInNewTab",
           "when": "editorIsOpen",
           "group": "navigation@1"
         }
@@ -148,7 +155,7 @@
         "command": "clawcode.openInNewTab",
         "title": "ClawCode: New Chat Tab",
         "category": "ClawCode",
-        "icon": "$(add)"
+        "icon": "$(comment-discussion)"
       }
     ],
     "configuration": {
@@ -161,9 +168,9 @@
         },
         "clawcode.requestTimeoutMs": {
           "type": "number",
-          "default": 60000,
+          "default": 300000,
           "minimum": 1000,
-          "markdownDescription": "单次 IPC 请求超时(毫秒)。默认 60 秒。LLM 调用可能慢,不建议设太小。"
+          "markdownDescription": "单次 IPC 请求超时(毫秒)。默认 5 分钟(300000)。LLM 长任务可能慢,设小会误报超时。"
         },
         "clawcode.restartMaxAttempts": {
           "type": "number",

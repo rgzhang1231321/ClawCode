@@ -195,6 +195,52 @@ namespace ClawCode.Agents
             }
         }
 
+        /// <summary>
+        /// 拿当前 session 的 in-memory messages 转成 UI 简化形态(IpcChatMessage:role + text)。
+        /// resume 后 VSCode 插件靠这个还原历史对话 webview -- 不返回完整 ChatMessage,避免泄漏
+        /// tool call / function call 内部细节给前端。
+        ///   - 无 session 或 in-memory history 拿不到 -> 返空数组(别让调用方崩)
+        ///   - 只取 TextContent 拼成单字符串;非文本内容(图片/函数调用)按 [非文本] 占位
+        ///   - Tool 角色的 tool result 文本也保留(用户能看见工具输出)
+        /// </summary>
+        public IReadOnlyList<IpcChatMessage> GetMessagesForUi()
+        {
+            ThrowIfDisposed();
+            if (_session is null) return Array.Empty<IpcChatMessage>();
+            if (!AgentSessionExtensions.TryGetInMemoryChatHistory(_session, out var messages))
+            {
+                return Array.Empty<IpcChatMessage>();
+            }
+            var result = new List<IpcChatMessage>(messages.Count);
+            foreach (var m in messages)
+            {
+                var role = m.Role.Value switch
+                {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    "system" => "system",
+                    "tool" => "tool",
+                    _ => "other",
+                };
+                var sb = new System.Text.StringBuilder();
+                foreach (var c in m.Contents)
+                {
+                    if (c is TextContent tc)
+                    {
+                        if (sb.Length > 0) sb.Append('\n');
+                        sb.Append(tc.Text);
+                    }
+                    else
+                    {
+                        if (sb.Length > 0) sb.Append('\n');
+                        sb.Append("[非文本内容]");
+                    }
+                }
+                result.Add(new IpcChatMessage(role, sb.ToString()));
+            }
+            return result;
+        }
+
         public async IAsyncEnumerable<AgentStreamChunk> SendAsync(string userMessage, [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
@@ -745,4 +791,12 @@ namespace ClawCode.Agents
             return result;
         }
     }
+
+    /// <summary>
+    /// UI 用消息简化形态 -- 只保留 role + 文本,tool call / function call 等内部细节不外泄。
+    /// 跨 ClawCode.Agents(产生方)和 ClawCode.Host(IPC 序列化方)共用,所以放 Agents 这边
+    /// (Host 反向引用 Agents,放 Host 会循环依赖)。
+    /// 反模式:不要在这里加 tool_call_id / function_name 之类字段 -- 前端不需要,泄漏反而绑死协议。
+    /// </summary>
+    public sealed record IpcChatMessage(string Role, string Content);
 }

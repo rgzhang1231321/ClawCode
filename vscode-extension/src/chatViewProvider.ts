@@ -22,7 +22,6 @@
  */
 
 import * as crypto from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import { ClawCodeProcess, ProcessState } from './clawcodeProcess';
@@ -30,6 +29,7 @@ import {
     ApproveRequest,
     ChunkEvent,
     HelloAckEvent,
+    IpcChatMessage,
     IpcEvent,
     IpcSessionItem,
     ListSessionsRequest,
@@ -80,7 +80,7 @@ export type WebviewOutbound =
     | { kind: 'approval_resolved'; requestId: string; outcome: 'approved' | 'denied' | 'error'; message?: string }
     | { kind: 'context_status'; text: string; selectionText?: string }
     | { kind: 'wakeup_event'; evt: WakeupEvent }
-    | { kind: 'session_loaded'; sessionId: string; name?: string };
+    | { kind: 'session_loaded'; sessionId: string; name?: string; messages?: IpcChatMessage[] };
 
 /**
  * WebviewViewProvider 实现 -- 注册到 vscode 的 viewsContainers.activitybar。
@@ -96,6 +96,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     /** 自定义 scheme,用于 diff 视图的 in-memory 文档 provider。 */
     public static readonly diffScheme = 'clawcode-diff';
     private view: vscode.WebviewView | null = null;
+    /**
+     * 备用 webview 引用 -- panel 模式下(WebviewPanel 不触发 resolveWebviewView),
+     * 由 ChatPanel 在创建后调 setPanelWebview 注入,让 postMessage 能正确路由。
+     * view 跟 panelWebview 互斥:WebviewView 模式用 view,WebviewPanel 模式用 panelWebview。
+     */
+    private panelWebview: vscode.Webview | null = null;
     private process: ClawCodeProcess | null = null;
     /** 已注册的 TextDocumentContentProvider disposable(diff 视图用)。 */
     private diffProviderDisposable: vscode.Disposable | null = null;
@@ -103,11 +109,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private pendingApprovals = new Map<string, ApprovalCardData>();
 
     /** extension.ts 注入 extensionUri(用于找 media 目录)。 */
-    constructor(private readonly extensionUri: vscode.Uri) { }
+    constructor(
+        private readonly extensionUri: vscode.Uri,
+        /** 可选 logger -- extension.ts 注入 outputChannel,webview 关键路径上写日志便于排查。 */
+        private readonly logger?: { appendLine: (msg: string) => void },
+    ) { }
+
+    /** 内部 log 包装,logger 缺失时静默 no-op(单测不依赖 vscode 也能跑)。 */
+    private log(msg: string): void {
+        this.logger?.appendLine(`[chatView] ${msg}`);
+    }
+
+    /**
+     * Panel 模式注入:由 ChatPanel 在创建 webview panel 后调用,把 panel 的 webview
+     * 引用存到 viewProvider,让 viewProvider.postMessage 能正确路由事件。
+     * 跟 WebviewView 模式互斥 -- viewProvider 同一时刻只服务一个 webview。
+     */
+    setPanelWebview(panel: vscode.WebviewPanel): void {
+        this.panelWebview = panel.webview;
+        // 推一次当前状态(若有 process 已就绪)
+        if (this.process) {
+            this.postMessage({ kind: 'state', state: this.process.currentState });
+        }
+        this.log(`setPanelWebview called, currentState=${this.process?.currentState ?? 'unbound'}`);
+    }
 
     /** 把进程和 view 绑定起来(在 extension.ts activate 时调用)。 */
     bindProcess(proc: ClawCodeProcess): void {
         if (this.process === proc) return;
+        this.log(`bindProcess called, old=${this.process ? 'bound' : 'unbound'}, new currentState=${proc.currentState}`);
         // 解绑旧的
         if (this.process) {
             this.process.removeAllListeners('stateChanged');
@@ -130,6 +160,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         proc.on('stderr', (line) => this.postMessage({ kind: 'stderr', line }));
         // Phase 11:wakeup_event 走专门处理器 -- post banner + 弹系统通知
         proc.on('wakeupEvent', (evt) => this.handleWakeupEvent(evt));
+        this.log(`bindProcess done, listeners attached; webview=${this.view ? 'attached' : 'not yet'}`);
+        // 如果 webview 已就绪,推一次当前状态(否则等 resolveWebviewView 时再推)
+        if (this.view) {
+            this.postMessage({ kind: 'state', state: proc.currentState });
+        }
     }
 
     /**
@@ -263,6 +298,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         _token: vscode.CancellationToken,
     ): void | Thenable<void> {
         this.view = webviewView;
+        this.log(`resolveWebviewView called, process=${this.process ? this.process.currentState : 'unbound'}`);
         const nonce = generateNonce();
         const mediaDir = vscode.Uri.joinPath(this.extensionUri, 'media');
         webviewView.webview.options = {
@@ -272,6 +308,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             localResourceRoots: [mediaDir],
         };
         webviewView.webview.html = this.buildHtml(nonce, webviewView.webview, mediaDir);
+        this.log(`webview html built (${webviewView.webview.html.length} chars), diffProvider=${this.diffProviderDisposable ? 'registered' : 'pending'}`);
         // Phase 5:注册 diff 文档 provider(若未注册)
         this.registerDiffProvider();
         // 接收 webview -> extension host 的消息
@@ -279,12 +316,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             (msg: WebviewInbound) => this.handleWebviewMessage(msg),
         );
         webviewView.onDidDispose(() => {
+            this.log('webview disposed');
             msgDisposable.dispose();
             this.view = null;
         });
         // 如果进程已就绪,推一次当前状态
         if (this.process) {
             this.postMessage({ kind: 'state', state: this.process.currentState });
+            this.log(`pushed initial state=${this.process.currentState} to webview`);
+        } else {
+            this.log('no process bound yet, webview will see state once process ready');
         }
         // Phase 6:推一次当前编辑器上下文状态
         this.updateContextStatus();
@@ -314,12 +355,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     /** postMessage 给 webview(view 没准备好时静默丢弃,等 ready 后由 webview 主动查询)。 */
     postMessage(msg: WebviewOutbound): void {
-        if (!this.view) return;
-        this.view.webview.postMessage(msg).then(
+        // WebviewView 模式 + WebviewPanel 模式:两者互斥,view 优先,panelWebview 兜底
+        const target = this.view?.webview ?? this.panelWebview;
+        if (!target) return;
+        target.postMessage(msg).then(
             () => { /* ok */ },
             (err) => {
                 // postMessage 失败通常是 webview 已 dispose,不阻塞主流程
-                console.warn('[ClawCode] postMessage failed:', err);
+                this.log(`postMessage failed: ${(err as Error).message ?? err}`);
             },
         );
     }
@@ -356,27 +399,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const msgDisposable = panel.webview.onDidReceiveMessage(
             (msg: WebviewInbound) => { void this.handleWebviewMessage(msg); },
         );
-        // 进程状态变更时也推到 panel
-        const proc = this.process;
-        const onState = (state: ProcessState) => {
-            panel.webview.postMessage({ kind: 'state', state }).then(
-                () => { /* ok */ },
-                () => { /* swallow */ },
-            );
-        };
-        // 显式 cast 到 EventEmitter 调 on/off
-        if (proc) (proc as unknown as EventEmitter).on('stateChanged', onState);
+        // 关键:用 setPanelWebview 让 viewProvider 内部的 postMessage 路由到 panel
+        //   避免手写每个事件订阅(简化代码 + 跟 ChatPanel 走同一套机制)
+        this.setPanelWebview(panel);
         panel.onDidDispose(() => {
             msgDisposable.dispose();
-            if (proc) (proc as unknown as EventEmitter).off('stateChanged', onState);
+            this.panelWebview = null;
         });
-        // 立即推一次当前状态
-        if (proc) {
-            panel.webview.postMessage({ kind: 'state', state: proc.currentState }).then(
-                () => { /* ok */ },
-                () => { /* swallow */ },
-            );
-        }
     }
 
     /** 对外暴露 buildHtml(ChatPanel 用),避免把 private 改成 public 影响其它调用。 */
@@ -387,7 +416,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     /** 处理 webview 发来的消息(转发给 process)。ChatPanel 直接调用,不走 postMessage 中转。 */
     public async handleWebviewMessage(msg: WebviewInbound): Promise<void> {
         if (!this.process) {
-            console.warn('[ClawCode] webview message received but process not bound');
+            this.log('webview message received but process not bound');
             return;
         }
         switch (msg.kind) {
@@ -442,7 +471,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 break;
             }
             default:
-                console.warn('[ClawCode] unknown webview message:', msg);
+                this.log(`unknown webview message: ${JSON.stringify(msg)}`);
                 break;
         }
     }
@@ -465,7 +494,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
      */
     private async sendMessage(message: string): Promise<void> {
         if (!this.process) {
-            console.warn('[ClawCode] sendMessage but process not bound');
+            this.log('sendMessage but process not bound');
+            return;
+        }
+        // 防御性 state 检查:webview 端已禁用发送按钮 + input,
+        // 但命令路径(sendSelectionFromActiveEditor 等)可能绕过 webview;
+        // 此处再把一道关,避免触发 not_ready reject
+        if (this.process.currentState !== 'ready') {
+            vscode.window.showWarningMessage(
+                `ClawCode: 进程未就绪 (state=${this.process.currentState}),请等待连接完成后再发送`,
+            );
+            this.log(`sendMessage aborted: process state=${this.process.currentState} (not ready)`);
             return;
         }
         if (!message || !message.trim()) {
@@ -579,7 +618,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!this.process) return;
         // 防重复点击:卡片已不在 pendingApprovals 中(已 resolved / 已取消)
         if (!this.pendingApprovals.has(requestId)) {
-            console.warn(`[ClawCode] approve for unknown/expired requestId: ${requestId}`);
+            this.log(`approve for unknown/expired requestId: ${requestId}`);
             return;
         }
         // 构造 payload -- 反模式检查:不带 Source 字段(D2 决策)
@@ -673,6 +712,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             vscode.window.showWarningMessage('ClawCode: 进程未就绪,无法列出会话');
             return;
         }
+        // 防御性 state 检查:webview 端已禁用按钮,但 webview 状态可能滞后
+        // (重连 / 状态推送延迟),host 端再把一道关,避免触发 not_ready reject
+        if (this.process.currentState !== 'ready') {
+            vscode.window.showWarningMessage(
+                `ClawCode: 进程未就绪 (state=${this.process.currentState}),请等待连接完成后再试`,
+            );
+            this.log(`handleOpenHistory aborted: process state=${this.process.currentState} (not ready)`);
+            return;
+        }
         // 1) 发 list_sessions -- sessions_listed 事件由 process 缓存到 _lastSessions
         const listReq: ListSessionsRequest = {
             id: `list-${Date.now()}`,
@@ -691,26 +739,44 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             vscode.window.showInformationMessage('ClawCode: 暂无已保存会话');
             return;
         }
-        // 3) 弹 QuickPick
-        const items: Array<vscode.QuickPickItem & { sessionId?: string }> = [
-            {
-                label: '$(add) 新会话',
-                description: '开始一个全新的对话',
-            },
-            ...sessions.map((s: IpcSessionItem) => ({
+        // 3) 弹 QuickPick -- 历史会话列表在顶部(主流聊天工具惯例),底部留"新会话"
+        //    用 Separator kind 把两组视觉上分开;新会话 = 发 reset 让 CLI 丢弃当前 session
+        type PickedItem = vscode.QuickPickItem & { sessionId?: string; isNew?: boolean };
+        const items: PickedItem[] = [
+            ...sessions.map((s: IpcSessionItem): PickedItem => ({
                 label: s.name || s.id.slice(0, 12),
                 description: `${s.model} · ${formatBytes(s.sizeBytes)} · ${formatRelativeTime(s.updatedAt)}`,
                 sessionId: s.id,
             })),
+            { label: '', kind: vscode.QuickPickItemKind.Separator },
+            {
+                label: '$(add) 新会话',
+                description: '开始一个全新的对话(丢弃当前会话)',
+                isNew: true,
+            },
         ];
         const picked = await vscode.window.showQuickPick(items, {
             title: 'ClawCode 会话',
-            placeHolder: '选择要恢复的会话,或新开一个',
+            placeHolder: '选择要恢复的会话,或选底部"新会话"',
             matchOnDescription: true,
         });
         if (!picked) return; // 用户取消
-        if (!picked.sessionId) return; // 选了"新会话",不做任何动作(保持当前会话)
-        // 4) 发 resume
+        if (picked.isNew) {
+            // 选"新会话" -> 发 reset 让 CLI 丢弃当前 session + 清空 webview
+            const resetReq = { id: `reset-${Date.now()}`, type: 'reset' as const };
+            const resetResult = await this.process!.send(resetReq);
+            if (!resetResult.ok) {
+                vscode.window.showErrorMessage(
+                    `ClawCode: 重置失败 - ${resetResult.error?.message ?? '未知错误'}`,
+                );
+                return;
+            }
+            this.postMessage({ kind: 'session_loaded', sessionId: 'new', name: '新会话' });
+            return;
+        }
+        if (!picked.sessionId) return; // separator,no-op
+        // 4) 发 resume -- IpcLoop 顺序:先发 session_resumed(带 messages),再发 result(ok=true)
+        //    所以 send 拿到 result 时,process 已缓存 _lastResumedMessages,可以直接消费
         const resumeReq: ResumeRequest = {
             id: `resume-${Date.now()}`,
             type: 'resume',
@@ -723,11 +789,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             );
             return;
         }
-        // 5) 通知 webview 清空消息流 + 显示 "已加载" 提示
+        // 5) 取缓存的历史消息(此时 process 必然已收到 session_resumed,见上)
+        //    messages 是新数组(consume 已清空旧缓存),直接转发给 webview
+        const messages = [...this.process.consumeLastResumedMessages()];
         this.postMessage({
             kind: 'session_loaded',
             sessionId: picked.sessionId,
             name: picked.label,
+            messages,
         });
     }
 
@@ -758,7 +827,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             html = fs.readFileSync(htmlPath, 'utf8');
         } catch (err) {
             // 文件不存在 -- fallback 到内联 HTML(保证 webview 至少能渲染)
-            console.error('[ClawCode] failed to read media/chat.html:', err);
+            this.log(`failed to read media/chat.html: ${(err as Error).message}`);
             html = FALLBACK_HTML;
         }
         return html
@@ -776,6 +845,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         this.pendingApprovals.clear();
         this.approveReqIdToInputReqId.clear();
+        // 清掉 panel 模式注入的 webview 引用(防止后续 postMessage 路由到已 dispose 的 panel)
+        this.panelWebview = null;
     }
 }
 

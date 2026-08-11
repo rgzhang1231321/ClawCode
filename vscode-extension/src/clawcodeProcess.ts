@@ -22,10 +22,12 @@ import {
     ChunkEvent,
     ErrorEvent,
     HelloAckEvent,
+    IpcChatMessage,
     IpcEvent,
     IpcRequest,
     IpcSessionItem,
     ResultEvent,
+    SessionResumedEvent,
     SessionsListedEvent,
     WakeupEvent,
 } from './protocol';
@@ -110,7 +112,7 @@ export interface ClawCodeProcessOptions {
 const DEFAULT_OPTS: Required<Pick<ClawCodeProcessOptions, 'executable' | 'args' | 'requestTimeoutMs' | 'maxRestartAttempts' | 'restartBackoffBaseMs' | 'shutdownTimeoutMs' | 'sigkillAfterMs' | 'spawnFn'>> & Pick<ClawCodeProcessOptions, 'cwd' | 'env' | 'logger'> = {
     executable: 'clawcode',
     args: ['--ipc', 'stdio'],
-    requestTimeoutMs: 60_000,
+    requestTimeoutMs: 300_000,
     maxRestartAttempts: 3,
     restartBackoffBaseMs: 1_000,
     shutdownTimeoutMs: 5_000,
@@ -159,6 +161,12 @@ export class ClawCodeProcess extends EventEmitter {
      * 重启 / 重新 list 时会被覆盖。
      */
     private _lastSessions: IpcSessionItem[] = [];
+    /**
+     * 最近一次 session_resumed 事件携带的历史消息(在对应 result 到达前缓存)。
+     * 顺序保证(对齐 IpcLoop.HandleResumeAsync):session_resumed 先到,result 后到。
+     * handleOpenHistory 拿到 result(ok)后,从这个 getter 拉消息推 webview。
+     */
+    private _lastResumedMessages: IpcChatMessage[] = [];
 
     constructor(options: ClawCodeProcessOptions = { executable: 'clawcode' }) {
         super();
@@ -199,6 +207,18 @@ export class ClawCodeProcess extends EventEmitter {
      */
     getLastSessions(): readonly IpcSessionItem[] {
         return this._lastSessions;
+    }
+
+    /**
+     * 取最近一次 session_resumed 事件携带的历史消息。
+     * ChatViewProvider.handleOpenHistory 在 resume 拿到 result(ok)后调用,
+     * 拿到消息推 webview 渲染,然后清空(防止下次 send 后误用旧数据)。
+     * 顺序保证:session_resumed 一定在 result 之前到达(IpcLoop 写 stdout 顺序固定)。
+     */
+    consumeLastResumedMessages(): readonly IpcChatMessage[] {
+        const msgs = this._lastResumedMessages;
+        this._lastResumedMessages = [];
+        return msgs;
     }
 
     /**
@@ -410,11 +430,15 @@ export class ClawCodeProcess extends EventEmitter {
                 break;
             case 'session_saved':
             case 'sessions_listed':
+            case 'session_resumed':
             case 'checkpoint_written':
             case 'compacted':
                 // sessions_listed 时把会话列表缓存到 _lastSessions(供 handleOpenHistory 取)
+                // session_resumed 时把历史消息缓存到 _lastResumedMessages(等 result 来了再消费)
                 if (evt.type === 'sessions_listed') {
                     this._lastSessions = (evt as SessionsListedEvent).sessions;
+                } else if (evt.type === 'session_resumed') {
+                    this._lastResumedMessages = (evt as SessionResumedEvent).messages;
                 }
                 this.emit('misc', evt);
                 break;

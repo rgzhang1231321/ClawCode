@@ -32,6 +32,13 @@
     <div id="root">
         <div id="messages" role="log" aria-live="polite"></div>
         <div id="contextStatus" class="context-status context-status-empty" hidden>无活动文件</div>
+        <!--
+          进度条:仅在 streaming 期间显示(由 chat.js 控显隐 + CSS animation 横向滚动)。
+          默认 hidden,避免空状态多一个 0 高度占位。
+        -->
+        <div id="statusProgress" class="status-progress" hidden>
+            <div class="status-progress-bar"></div>
+        </div>
         <div id="status" class="status-idle">未连接</div>
         <form id="composer" autocomplete="off">
             <textarea id="input" placeholder="向 ClawCode 发送消息... (Enter 发送, Shift+Enter 换行; @file:path 引用文件)"

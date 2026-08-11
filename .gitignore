@@ -32,3 +32,11 @@ build/out/
 # Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
 # should NOT be excluded as they contain compiler settings and other important
 # information for Eclipse / Flash Builder.
+
+# Phase 22+:本地工作产物 / 个人笔记,不入仓
+ClawCode/
+vscode-extension/.vscode/
+*.log
+SESSION_SUMMARY.md
+claudesystem.md
+MAF*.md

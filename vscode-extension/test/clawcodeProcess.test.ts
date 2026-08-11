@@ -570,6 +570,77 @@ describe('ClawCodeProcess -- sessions_listed 缓存(多 tab + 历史)', () => {
     });
 });
 
+describe('ClawCodeProcess -- session_resumed 缓存(历史会话内容回填)', () => {
+    let mock: MockChildProcess;
+    let proc: ClawCodeProcess;
+
+    beforeEach(() => {
+        mock = new MockChildProcess();
+        proc = new ClawCodeProcess(makeTestOptions(mock));
+    });
+
+    afterEach(async () => {
+        try { await proc.dispose(); } catch { /* swallow */ }
+    });
+
+    it('初始 consumeLastResumedMessages 是空数组', () => {
+        assert.deepStrictEqual(proc.consumeLastResumedMessages(), []);
+    });
+
+    it('收到 session_resumed -> consumeLastResumedMessages 返回正确数据', () => {
+        proc.start();
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'session_resumed',
+            sessionId: 'session-001',
+            messages: [
+                { role: 'user', content: 'hello' },
+                { role: 'assistant', content: 'hi there' },
+                { role: 'tool', content: '[非文本内容]' },
+            ],
+        }));
+        const msgs = proc.consumeLastResumedMessages();
+        assert.strictEqual(msgs.length, 3);
+        assert.strictEqual(msgs[0].role, 'user');
+        assert.strictEqual(msgs[0].content, 'hello');
+        assert.strictEqual(msgs[1].role, 'assistant');
+        assert.strictEqual(msgs[2].role, 'tool');
+    });
+
+    it('consumeLastResumedMessages 消费后清空缓存(下次返回空)', () => {
+        proc.start();
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'session_resumed',
+            sessionId: 'session-002',
+            messages: [{ role: 'user', content: 'abc' }],
+        }));
+        const first = proc.consumeLastResumedMessages();
+        assert.strictEqual(first.length, 1);
+        // 第二次消费:空数组
+        assert.deepStrictEqual(proc.consumeLastResumedMessages(), []);
+    });
+
+    it('多次 session_resumed -> 后者覆盖前者(仅保留最新)', () => {
+        proc.start();
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'session_resumed',
+            sessionId: 'old',
+            messages: [{ role: 'user', content: 'old' }],
+        }));
+        mock.emitStdoutLine(JSON.stringify({
+            type: 'session_resumed',
+            sessionId: 'new',
+            messages: [
+                { role: 'user', content: 'new-1' },
+                { role: 'assistant', content: 'new-2' },
+            ],
+        }));
+        const msgs = proc.consumeLastResumedMessages();
+        assert.strictEqual(msgs.length, 2);
+        assert.strictEqual(msgs[0].content, 'new-1');
+        assert.strictEqual(msgs[1].content, 'new-2');
+    });
+});
+
 describe('ClawCodeProcess -- waitForProcessExit / kill(多 tab 关闭路径)', () => {
     let mock: MockChildProcess;
     let proc: ClawCodeProcess;

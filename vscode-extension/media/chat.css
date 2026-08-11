@@ -116,6 +116,41 @@ html, body {
 .status-crashed { color: var(--vscode-terminal-ansiRed, #f48771); font-weight: bold; }
 .status-disposed { opacity: 0.5; }
 
+/*
+ * 流式生成进度条 -- 仅在 streaming 时显隐。
+ * 2px 高,横跨 status 条上沿。indeterminate 模式:从左到右循环滑动一条短色块。
+ * 不用 transform/opacity 改色(-- 避免与 VSCode 主题冲突);
+ * 单纯 background-position 平移即可。
+ *
+ * 进度条不是 spinner -- 用户已经在看 agent 消息气泡(▋ 光标在闪) +
+ * 状态条文字(思考中/生成中 Xs) + 进度条 = 三重信号。
+ */
+#statusProgress {
+    height: 2px;
+    background: transparent;
+    overflow: hidden;
+    /* 紧贴 #status 上沿 -- 不加 border,跟 status 一体 */
+    position: relative;
+}
+
+#statusProgress[hidden] {
+    display: none;
+}
+
+#statusProgress .status-progress-bar {
+    height: 100%;
+    width: 30%;
+    background: var(--vscode-progressBar-background, #0e70c0);
+    /* 滑动动画:1.4s 一轮,无限循环,ease-in-out 让两端稍慢(更像"在动") */
+    animation: status-progress-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes status-progress-slide {
+    0%   { transform: translateX(-100%); }
+    50%  { transform: translateX(330%); }
+    100% { transform: translateX(-100%); }
+}
+
 /* ============================================================
  * Phase 6:编辑器上下文状态条 + @file 引用提示
  * ============================================================ */

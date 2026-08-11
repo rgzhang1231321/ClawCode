@@ -76,6 +76,7 @@ function isKnownEventType(t: unknown): t is EventType {
         'trace',
         'session_saved',
         'sessions_listed',
+        'session_resumed',
         'checkpoint_written',
         'compacted',
         'result',

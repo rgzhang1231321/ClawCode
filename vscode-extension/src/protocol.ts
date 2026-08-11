@@ -37,13 +37,14 @@ export type RequestType =
     | 'compact'
     | 'shutdown';
 
-/** 事件 type 字符串常量(10 个,对齐 IpcEvent JsonDerivedType)。 */
+/** 事件 type 字符串常量(11 个,对齐 IpcEvent JsonDerivedType)。 */
 export type EventType =
     | 'hello_ack'
     | 'chunk'
     | 'trace'
     | 'session_saved'
     | 'sessions_listed'
+    | 'session_resumed'
     | 'checkpoint_written'
     | 'compacted'
     | 'result'
@@ -365,6 +366,36 @@ export interface SessionsListedEvent {
     sessions: IpcSessionItem[];
 }
 
+/**
+ * UI 渲染用的简化消息形态(对齐 C# IpcChatMessage,见 ClawCode.Agents.IpcChatMessage)。
+ *
+ * 反模式(避免):
+ *   - 不要回传完整 ChatMessage(含 tool_call / function_call 等结构) -- 协议层只承担 UI 还原
+ *   - 不要把 tool_call 的 ArgumentsJson 塞进 content(否则前端要再解析一遍,职责混乱)
+ *   - 角色枚举限定 5 档,跟 C# 端 GetMessagesForUi 的 switch 对齐,其他角色用 'other'
+ */
+export interface IpcChatMessage {
+    role: 'user' | 'assistant' | 'system' | 'tool' | 'other';
+    /** 文本内容(已合并多段 TextContent,非文本段用 "[非文本内容]" 占位)。 */
+    content: string;
+}
+
+/**
+ * §4.5 session_resumed 事件:resume 成功后立即发出,带还原后的历史消息。
+ *
+ * 顺序保证(对齐 IpcLoop.HandleResumeAsync):
+ *   1) session_resumed -- 带 messages 数组
+ *   2) result(ok=true) -- 请求回执
+ *
+ * VSCode 插件在 handleOpenHistory 里 await process.send(resumeReq),等到的 result 时
+ * session_resumed 已被 process 缓存到 _lastResumedMessages,可一并取走推 webview。
+ */
+export interface SessionResumedEvent {
+    type: 'session_resumed';
+    sessionId: string;
+    messages: IpcChatMessage[];
+}
+
 /** §4.6 checkpoint_written 事件。 */
 export interface CheckpointWrittenEvent {
     type: 'checkpoint_written';
@@ -410,13 +441,14 @@ export interface WakeupEvent {
     kind: 'cron' | 'wakeup' | string;
 }
 
-/** 事件 discriminated union(10 个 type)。 */
+/** 事件 discriminated union(11 个 type)。 */
 export type IpcEvent =
     | HelloAckEvent
     | ChunkEvent
     | TraceEvent
     | SessionSavedEvent
     | SessionsListedEvent
+    | SessionResumedEvent
     | CheckpointWrittenEvent
     | CompactedEvent
     | ResultEvent

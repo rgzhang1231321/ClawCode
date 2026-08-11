@@ -537,6 +537,18 @@ namespace ClawCode.Host.Ipc
                         ct).ConfigureAwait(false);
                     return;
                 }
+                // 对齐 TUI ChatLoop.ResumeSessionAsync:释放旧 agent -> 重建 -> Restore。
+                //   MAF 的 DeserializeSessionAsync 在 agent 已跑过对话时,旧 session 残留的
+                //   state bag 会干扰 InMemoryChatHistoryProvider state 还原,导致
+                //   TryGetInMemoryChatHistory 拿不到 messages -> GetMessagesForUi 返空 ->
+                //   前端只显示"已加载会话 xxx"没有对话气泡。必须新建 agent 实例才能干净还原。
+                if (_agent is IAsyncDisposable oldAgent)
+                {
+                    try { await oldAgent.DisposeAsync().ConfigureAwait(false); }
+                    catch { /* swallow:旧 agent 释放失败不阻塞 resume */ }
+                }
+                _agent = null;
+                EnsureAgent();
                 var ok = await _agent!.RestoreSessionAsync(file.SessionJson, ct).ConfigureAwait(false);
                 if (!ok)
                 {
@@ -550,6 +562,19 @@ namespace ClawCode.Host.Ipc
                         ct).ConfigureAwait(false);
                     return;
                 }
+                // 拉历史消息:VSCode 插件靠 session_resumed 还原 webview 显示
+                // IpcChatMessage 来自 ClawCode.Agents,而 IClawAgent 故意不暴露
+                // in-memory chat history。这里 cast 到具体类 ClawCode -- IpcLoop
+                // 已经是 Host 强耦合 Agents 实现的位置,cast 不引入新耦合。
+                // 完整限定避免与命名空间同名冲突(ClawCode.Agents.ClawCode)。
+                var concrete = _agent as ClawCode.Agents.ClawCode
+                    ?? throw new InvalidOperationException(
+                        "IpcLoop 需要 ClawCode 具体类型以读取 UI 消息,但拿到 "
+                        + _agent?.GetType().FullName);
+                var uiMessages = concrete.GetMessagesForUi();
+                await _writer.WriteAsync(
+                    new SessionResumedEvent(hit.Id, uiMessages.ToArray()),
+                    ct).ConfigureAwait(false);
                 await _writer.WriteAsync(
                     new ResultEvent(req.Id, Ok: true),
                     ct).ConfigureAwait(false);

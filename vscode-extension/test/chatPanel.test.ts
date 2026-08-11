@@ -256,6 +256,50 @@ describe('ChatPanel -- dispose 路径(多 tab 关闭)', () => {
         assert.ok(after > before, 'dispose 后日志行数应增加');
         assert.ok(outChannel.lines.some((l) => l.includes('disposing')), '应有 disposing 日志');
     });
+
+    it('process 事件能正确路由到 panel webview (修复 panel 模式 postMessage 丢事件 bug)', async () => {
+        panel = makePanel();
+        await sleep(20);
+        // 收集 panel.webview 收到的所有 postMessage
+        // 注意:makePanel 内部 freshMock 是新的 MockWebviewPanel,跟外部 mockPanel 不同实例
+        // 必须替换 panel.panel.webview.postMessage(panel 持有的 webview),不是 mockPanel.webview
+        const received: unknown[] = [];
+        const origPost = panel!.panel.webview.postMessage;
+        panel!.panel.webview.postMessage = (msg: unknown) => {
+            received.push(msg);
+            return Promise.resolve(true);
+        };
+        try {
+            // 模拟 CLI 推 hello_ack(经 process 事件 -> viewProvider.postMessage -> panel.webview)
+            panel!.process.emit('helloAck', {
+                type: 'hello_ack',
+                protocolVersion: 1,
+                cliVersion: '0.1.0',
+                agentConfigSnapshot: {
+                    model: 'test',
+                    endpoint: 'http://test',
+                    workspaceRoot: '/tmp',
+                    mcpServers: [],
+                    skills: [],
+                    summarization: 'truncate',
+                    maxTokenCompact: null,
+                    hasApiKey: false,
+                },
+            });
+            await sleep(10);
+            // hello_ack 路由到了 panel.webview -- 这是关键(原来 panel 模式下 this.view=null 会被丢)
+            const helloAck = received.find((m) => (m as { kind?: string }).kind === 'hello_ack');
+            assert.ok(helloAck, 'hello_ack 应被路由到 panel webview');
+
+            // 模拟 chunk text 路由
+            panel!.process.emit('chunk', { type: 'chunk', kind: 'text', content: 'hi' });
+            await sleep(10);
+            const chunkMsg = received.find((m) => (m as { kind?: string }).kind === 'chunk');
+            assert.ok(chunkMsg, 'chunk 应被路由到 panel webview');
+        } finally {
+            panel!.panel.webview.postMessage = origPost;
+        }
+    });
 });
 
 function sleep(ms: number): Promise<void> {

@@ -1,5 +1,6 @@
 using System;
 using System.Text.Json.Serialization;
+using ClawCode.Agents;
 
 namespace ClawCode.Host.Ipc
 {
@@ -151,6 +152,7 @@ namespace ClawCode.Host.Ipc
     [JsonDerivedType(typeof(TraceEvent), "trace")]
     [JsonDerivedType(typeof(SessionSavedEvent), "session_saved")]
     [JsonDerivedType(typeof(SessionsListedEvent), "sessions_listed")]
+    [JsonDerivedType(typeof(SessionResumedEvent), "session_resumed")]
     [JsonDerivedType(typeof(CheckpointWrittenEvent), "checkpoint_written")]
     [JsonDerivedType(typeof(CompactedEvent), "compacted")]
     [JsonDerivedType(typeof(ResultEvent), "result")]
@@ -241,6 +243,14 @@ namespace ClawCode.Host.Ipc
 
     /// <summary>§4.5 sessions_listed:list_sessions 成功的回执,带会话列表(按 UpdatedAt 倒序)。</summary>
     public sealed record SessionsListedEvent(IpcSessionItem[] Sessions) : IpcEvent();
+
+    /// <summary>
+    /// session_resumed:resume 成功后回执,带刚恢复的会话消息列表(已转成 UI 可渲染的简化形态)。
+    /// 让 VSCode 插件能直接还原历史对话的 webview 显示,不用自己解析 MAF session JSON。
+    /// 反模式:不要回传完整 ChatMessage(含 tool call / function call 等) -- 协议只承担 UI 还原职责。
+    /// IpcChatMessage 类型在 ClawCode.Agents 命名空间(避免 Host <-> Agents 循环依赖)。
+    /// </summary>
+    public sealed record SessionResumedEvent(string SessionId, IpcChatMessage[] Messages) : IpcEvent();
 
     /// <summary>sessions 列表元素(对齐 §4.5 sessions 元素字段表)。</summary>
     public sealed record IpcSessionItem(
